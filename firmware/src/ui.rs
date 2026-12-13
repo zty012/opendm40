@@ -137,7 +137,12 @@ impl View {
 /// Which DMM function button a touch at (x, y) hits (the function row:
 /// BTN_N buttons at `btn_x`, see DmmView::draw_static).
 pub fn button_hit(x: u16, y: u16) -> Option<usize> {
-    if y >= BTN_Y { Some(btn_col(x)) } else { None }
+    if y < BTN_Y { return None; }
+    if cfg!(feature = "dmm-auto") {
+        let col = (x / AUTO_BTN_PITCH as u16).min(BTN_N as u16) as usize;
+        return Some(if col == 0 { BTN_N } else { col - 1 });
+    }
+    Some(btn_col(x))
 }
 
 fn button_index(b: Button) -> usize {
@@ -438,6 +443,15 @@ pub fn strip_acc(d: &mut crate::scope_ui::StripData, r: &Reading, acc: Option<Ac
 pub const BTN_N: usize = 7;
 pub const BTN_W: i16 = 64;
 pub const BTN_PITCH: i16 = 68;
+const AUTO_BTN_PITCH: i16 = 60;
+const AUTO_BTN_W: i16 = 56;
+static AUTO_SELECTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn set_smart_auto_selected(on: bool) {
+    if cfg!(feature = "dmm-auto") {
+        AUTO_SELECTED.store(on, core::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// The W button's coupling (pw::COUP_*): its glyph DC / AC / AC+DC as the
 /// V / A buttons show theirs (`set_power_coup`).
@@ -505,8 +519,8 @@ pub fn set_btn_mem(mem: u8) {
 /// (BTN_GLYPH 0x09, stockfont_w.rs from tools/mkwglyph.py: the stock AC and
 /// DC button glyphs scaled down, side by side with a slash), distinct from
 /// the AC+DC glyph (the two stacked) and the plain DC / AC ones.
-fn auto_pair(x: i16, y: i16, h: i16, c: Color, letter: &str) {
-    btn_pair(x, y, h, c, (sf::LETTERS, letter, 0), (sf::BTN_GLYPH, "\u{9}", 0), 3);
+fn auto_pair(x: i16, y: i16, w: i16, h: i16, c: Color, letter: &str) {
+    btn_pair(x, y, w, h, c, (sf::LETTERS, letter, 0), (sf::BTN_GLYPH, "\u{9}", 0), 3);
 }
 
 /// Left edge of function button `i`.
@@ -521,9 +535,9 @@ fn btn_col(x: u16) -> usize {
 
 /// Two glyph runs centred together in a function button (3 px apart at
 /// their advance boxes): (font, text, dy) each.
-fn btn_pair(x: i16, y: i16, h: i16, c: Color, a: (sf::Font, &str, i16), b: (sf::Font, &str, i16), gap: i16) {
+fn btn_pair(x: i16, y: i16, w: i16, h: i16, c: Color, a: (sf::Font, &str, i16), b: (sf::Font, &str, i16), gap: i16) {
     let (wa, wb) = (sf::text_width(a.0, a.1, 0), sf::text_width(b.0, b.1, 0));
-    let x0 = x + (BTN_W - (wa + gap + wb)) / 2;
+    let x0 = x + (w - (wa + gap + wb)) / 2;
     sf::glyphs(a.0, rect(x0, y + a.2, wa + 1, h), a.1, STATUS_FG, c, 1, 0);
     sf::glyphs(b.0, rect(x0 + wa + gap, y + b.2, wb + 1, h), b.1, STATUS_FG, c, 1, 0);
 }
@@ -536,9 +550,9 @@ fn btn_pair(x: i16, y: i16, h: i16, c: Color, a: (sf::Font, &str, i16), b: (sf::
 /// button carries the stock small "ON" tag (gui_v2_6.h: glyph 0x20 of font
 /// 0x0806c724, 20 x 12) right of the ohm glyph. Button 6 = the power meter:
 /// "W" in the LETTERS face (our W of that face, stockfont_w.rs).
-fn dmm_button(i: usize, x: i16, y: i16, h: i16, outside: Color, selected: bool, mode: u8, acdc: bool, ohm_on: bool) {
+fn dmm_button(i: usize, x: i16, y: i16, w: i16, h: i16, outside: Color, selected: bool, mode: u8, acdc: bool, ohm_on: bool) {
     let c = if selected { SEL } else { BTN };
-    sf::rbox(rect(x, y, BTN_W, h), 8, c, outside);
+    sf::rbox(rect(x, y, w, h), 8, c, outside);
     let mem = BTN_MEM.load(core::sync::atomic::Ordering::Relaxed);
     let sub = if CPL_AUTO.load(core::sync::atomic::Ordering::Relaxed) {
         3
@@ -551,35 +565,35 @@ fn dmm_button(i: usize, x: i16, y: i16, h: i16, outside: Color, selected: bool, 
         0 | 1 => {
             let (amp, l) = (i == 1, if i == 1 { "A" } else { "V" });
             match submem::btn_coupling(mem, amp, mode, sub) {
-                3 => auto_pair(x, y, h, c, l),
-                k => btn_pair(x, y, h, c, (sf::LETTERS, l, 0), (sf::BTN_GLYPH, ["\u{4}", "\u{5}", "\u{6}"][k as usize], 0), 3),
+                3 => auto_pair(x, y, w, h, c, l),
+                k => btn_pair(x, y, w, h, c, (sf::LETTERS, l, 0), (sf::BTN_GLYPH, ["\u{4}", "\u{5}", "\u{6}"][k as usize], 0), 3),
             }
         }
         2 => {
             if ohm_on {
-                let w = sf::text_width(sf::BTN_GLYPH, "\u{3a9}", 0);
-                let x0 = x + (BTN_W - (w + 3 + 20)) / 2;
-                sf::glyphs(sf::BTN_GLYPH, rect(x0, y - 1, w + 1, h), "\u{3a9}", STATUS_FG, c, 1, 0);
-                sf::glyphs(sf::ON_TAG, rect(x0 + w + 3, y + h / 2 - 3, 21, 12), " ", STATUS_FG, c, 1, 0);
+                let glyph_w = sf::text_width(sf::BTN_GLYPH, "\u{3a9}", 0);
+                let x0 = x + (w - (glyph_w + 3 + 20)) / 2;
+                sf::glyphs(sf::BTN_GLYPH, rect(x0, y - 1, glyph_w + 1, h), "\u{3a9}", STATUS_FG, c, 1, 0);
+                sf::glyphs(sf::ON_TAG, rect(x0 + glyph_w + 3, y + h / 2 - 3, 21, 12), " ", STATUS_FG, c, 1, 0);
             } else {
-                sf::glyphs(sf::BTN_GLYPH, rect(x, y - 1, BTN_W, h), "\u{3a9}", STATUS_FG, c, 8, 0);
+                sf::glyphs(sf::BTN_GLYPH, rect(x, y - 1, w, h), "\u{3a9}", STATUS_FG, c, 8, 0);
             }
         }
-        3 => sf::glyphs(sf::BTN_GLYPH, rect(x, y, BTN_W, h), "\u{11}", STATUS_FG, c, 8, 0),
+        3 => sf::glyphs(sf::BTN_GLYPH, rect(x, y, w, h), "\u{11}", STATUS_FG, c, 8, 0),
         // The sub-mode in force or a tap's first (`submem`).
         4 => {
             let (d, k) = ((sf::BTN_GLYPH, "\u{8}", -1), (sf::BTN_GLYPH, "\u{7}", 0));
             let (a, b) = if submem::btn_cont_diode(mem, mode) == 11 { (k, d) } else { (d, k) };
-            btn_pair(x, y, h, c, a, b, 3)
+            btn_pair(x, y, w, h, c, a, b, 3)
         }
         5 => {
             let (f, t) = ((sf::BTN_GLYPH, "\u{10}", -2), (sf::BTN_GLYPH, "\u{2103}", 0));
             let (a, b) = if submem::btn_hz_temp(mem, mode) == 15 { (t, f) } else { (f, t) };
-            btn_pair(x, y, h, c, a, b, 3)
+            btn_pair(x, y, w, h, c, a, b, 3)
         }
         _ => {
             let g = pw_glyph(POWER_COUP.load(core::sync::atomic::Ordering::Relaxed));
-            btn_pair(x, y, h, c, (sf::LETTERS, "W", 0), (sf::BTN_GLYPH, g, 0), 3)
+            btn_pair(x, y, w, h, c, (sf::LETTERS, "W", 0), (sf::BTN_GLYPH, g, 0), 3)
         }
     }
 }
@@ -604,7 +618,7 @@ pub fn func_band(button: Button, mode: u8, acdc: bool, ohm_on: bool) {
     // Power meter: the V / A buttons with their plain DC glyphs.
     let mode = if button == Button::Power { 255 } else { mode };
     for i in 0..BTN_N {
-        dmm_button(i, btn_x(i), FUNC_Y as i16 + 4, 36, S_BAR, i == sel, mode, acdc, ohm_on);
+        dmm_button(i, btn_x(i), FUNC_Y as i16 + 4, BTN_W, 36, S_BAR, i == sel, mode, acdc, ohm_on);
     }
 }
 
@@ -849,9 +863,18 @@ impl DmmView {
         self.ohm_on = ohm_on;
         let sel = button_index(button);
         let mode = if button == Button::Power { 255 } else { mode };
-        // 36 px tall (rows 280..315) and from x 4: 4 px off the screen edges.
+        let y = BTN_Y as i16;
+        let smart = cfg!(feature = "dmm-auto");
+        let selected = smart && AUTO_SELECTED.load(core::sync::atomic::Ordering::Relaxed);
+        if smart {
+            let c = if selected { SEL } else { BTN };
+            let r = rect(2, y, AUTO_BTN_W, 36);
+            sf::rbox(r, 8, c, BG);
+            sf::glyphs(sf::F14, r, "Auto", STATUS_FG, c, 8, 0);
+        }
         for i in 0..BTN_N {
-            dmm_button(i, btn_x(i), BTN_Y as i16, 36, BG, i == sel, mode, acdc, ohm_on);
+            let (x, w) = if smart { (2 + AUTO_BTN_PITCH * (i as i16 + 1), AUTO_BTN_W) } else { (btn_x(i), BTN_W) };
+            dmm_button(i, x, y, w, 36, BG, !selected && i == sel, mode, acdc, ohm_on);
         }
         self.invalidate();
     }

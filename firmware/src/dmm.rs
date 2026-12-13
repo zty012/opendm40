@@ -13,6 +13,10 @@
 //! (COUNTS_MODEL). The model byte itself (`model()`) still identifies the
 //! instrument (About page, BT name / cmd 00).
 
+#[cfg(feature = "dmm-auto")]
+#[path = "dmm/smart_auto.rs"]
+mod smart_auto;
+
 use core::ptr::read_volatile;
 
 use crate::clock::Clock;
@@ -1718,6 +1722,8 @@ struct CapRamp {
 }
 
 pub struct Dmm {
+    #[cfg(feature = "dmm-auto")]
+    smart_auto: smart_auto::State,
     model: u8,
     mode: u8,
     /// m+5 == 2: AC+DC. `phase_n` = S+10 (readings left in this phase),
@@ -2610,6 +2616,8 @@ impl Dmm {
             r25: 0,
             prev_ad1: 0,
             r22: 0,
+            #[cfg(feature = "dmm-auto")]
+            smart_auto: smart_auto::State::Off,
             ohm_settled: false,
             ohm_prev: f32::NAN,
             ohm_ok: false,
@@ -2812,6 +2820,132 @@ impl Dmm {
     pub fn button(&self) -> Button {
         if self.pw.on { Button::Power } else { button_of(self.mode) }
     }
+    pub fn smart_auto_enabled(&self) -> bool {
+        #[cfg(feature = "dmm-auto")]
+        { self.smart_auto.enabled() }
+        #[cfg(not(feature = "dmm-auto"))]
+        { false }
+    }
+
+    #[cfg(feature = "dmm-auto")]
+    #[inline(never)]
+    #[link_section = ".cold"]
+    pub fn enter_smart_auto(&mut self, clk: &mut Clock) {
+        if self.smart_auto_enabled() || self.suspended || hy::streaming() || self.aprot.is_some() || self.fuse_job.is_some() {
+            return;
+        }
+        self.ovl_clear(clk.now_ms());
+        self.acdc = false;
+        self.cpl_auto = false;
+        // Keep the 6 V row for detection and normal DC autoranging above it.
+        self.manual = false;
+        self.smart_auto = smart_auto::State::voltage(clk.now_ms(), 0);
+        self.set(clk, 1, 0, ENTRY_MS);
+    }
+
+    #[cfg(feature = "dmm-auto")]
+    #[inline(never)]
+    #[link_section = ".cold"]
+    pub fn cancel_smart_auto(&mut self, clk: &mut Clock) {
+        if !self.smart_auto_enabled() {
+            return;
+        }
+        if self.smart_auto.source_on() {
+            self.smart_source_off();
+        }
+        self.smart_auto = smart_auto::State::Off;
+        self.set(clk, 1, 0, ENTRY_MS);
+    }
+
+    #[cfg(feature = "dmm-auto")]
+    fn smart_source_off(&mut self) {
+        // Disconnect the continuity row's SVSO1 bus drive before moving
+        // the relay. R20 = 0 also silences the CMP pin.
+        hy::write(0x20, &[0]);
+        hy::write(0x2F, &[CFG_F11[0][15] & 0xF0]);
+        self.beep_on = false;
+    }
+
+    #[cfg(feature = "dmm-auto")]
+    #[inline(never)]
+    #[link_section = ".cold"]
+    fn smart_voltage_row(&mut self, now: u64, mut row: [u8; hy::CFG_LEN]) -> [u8; hy::CFG_LEN] {
+        self.smart_auto.rearm_voltage(now);
+        row[5] = (row[5] & 0x3F) | 0x40; // AD2 gain x1
+        row[6] = sentinel::R26_AD2_256;
+        row[7] = 0x1D; // OP1O - AGND, PB6 reference
+        row[9] = sentinel::R29_ENPKH;
+        row
+    }
+
+    #[cfg(feature = "dmm-auto")]
+    fn smart_start_probe(&mut self, clk: &mut Clock) {
+        // A lack of voltage is not continuity. Connect the test source,
+        // but keep mode/range unchanged. Neither a new mode nor an AD1
+        // result is needed to qualify the tone.
+        hy::quiesce();
+        hy::write(0x23, &[0]);
+        relay_pa(clk, 1);
+        self.pa_now = Some(1);
+        self.a_blind = true;
+        let mut row = CFG_F11[0];
+        row[0] &= !0x04; // comparator on, CMP pin silent until qualified
+        let ad1 = row[3];
+        row[3] &= !0x80; // enable after AD2, as in write_config
+        row[5] &= sentinel::JACK_R25_MASK; // AD2 gain x0.5
+        row[6] = sentinel::R26_AD2_256;
+        row[7] = sentinel::R27_OP1O_PB3;
+        row[9] = sentinel::R29_ENPKH;
+        hy::configure(&row);
+        // Keep AD1 running for OP1 chopping, but do not read its results.
+        hy::write(0x23, &[ad1]);
+        self.smart_auto = smart_auto::State::probe(clk.now_ms());
+    }
+
+    #[cfg(feature = "dmm-auto")]
+    fn smart_auto_poll(&mut self, clk: &mut Clock, now: u64) -> bool {
+        use smart_auto::{Action, Peaks};
+        if (self.mode, self.range) != (1, 0) {
+            return false;
+        }
+        if !self.smart_auto.due(now) {
+            return self.smart_auto.source_on();
+        }
+        let mut data = [0; 6];
+        hy::read(0x0E, &mut data);
+        let peaks = if hy::read1(0x26) == sentinel::R26_AD2_256 && hy::read1(0x29) == sentinel::R29_ENPKH {
+            Peaks(hy::s24(&data[..3]), hy::s24(&data[3..]))
+        } else {
+            Peaks(1, 0) // unknown, not a quiet input
+        };
+        let cmp = self.smart_auto.source_on() && hy::read1(0x14) & 0x40 != 0;
+        match self.smart_auto.sample(now, peaks, cmp) {
+            Action::ResetPeaks => {
+                hy::write(0x29, &[0]);
+                hy::write(0x29, &[sentinel::R29_ENPKH]);
+            }
+            Action::StartProbe if self.probe || self.aprot.is_some() => {
+                self.smart_auto.rearm_voltage(now);
+            }
+            Action::StartProbe => {
+                self.smart_start_probe(clk);
+                return true;
+            }
+            Action::Sound => {
+                hy::write(0x20, &[CFG_F11[0][0]]);
+                self.beep_on = true;
+            }
+            Action::Stop => {
+                self.smart_source_off();
+                self.smart_auto = self.smart_auto.after_stop(now);
+                self.set(clk, 1, 0, 110); // discard conversions across the relay transition
+                return true;
+            }
+            Action::None => {}
+        }
+        self.smart_auto.source_on()
+    }
+
     pub fn is_auto(&self) -> bool {
         !self.manual
     }
@@ -3048,6 +3182,11 @@ impl Dmm {
 
     /// FUN_08012c30: quiesce, relays, 22 config bytes, INTE = 0.
     fn write_config(&mut self, clk: &mut Clock) {
+        #[cfg(feature = "dmm-auto")]
+        if self.smart_auto.source_on() {
+            self.smart_source_off();
+            self.smart_auto = self.smart_auto.after_stop(clk.now_ms());
+        }
         if self.pw.on {
             return self.pw_write_config(clk);
         }
@@ -3127,6 +3266,9 @@ impl Dmm {
         // pointed at the A-jack shunt (or the V tap in DC A), sentinel.rs.
         let mask = if self.fuse_job.is_some() || src_row.is_some() { 0 } else { self.sent.mask };
         let (row, kind) = sentinel::sentinel_row(m, r as u8, self.acdc, mask, cfg);
+
+        #[cfg(feature = "dmm-auto")]
+        let row = if self.smart_auto_enabled() && (m, r) == (1, 0) { self.smart_voltage_row(clk.now_ms(), row) } else { row };
         // The comparator rows' negative leg (sentinel NEGATIVE LEG): AD2 on
         // PB1 (not ohm 600 Mohm: its phases write R32 whole).
         let neg = !is_ohm600(m, self.range) && sentinel::neg_leg(m, r as u8, self.acdc, kind, sentinel::variant());
@@ -3160,7 +3302,8 @@ impl Dmm {
         }
         let restart = dc_rows && row[2] == self.r22 && row[3] & 0x80 != 0;
         self.jwin = 0;
-        if sentinel::ad1_last(kind, &row) || ((self.probe || restart) && row[3] & 0x80 != 0) {
+        let smart_ad2 = self.smart_auto_enabled() && (m, r) == (1, 0);
+        if sentinel::ad1_last(kind, &row) || ((self.probe || restart || smart_ad2) && row[3] & 0x80 != 0) {
             let mut c = row;
             c[3] &= !0x80;
             hy::configure(&c);
@@ -3652,6 +3795,7 @@ impl Dmm {
     /// FUNC_V_AUTO / FUNC_A_AUTO = the AUTO coupling (the setting: it does
     /// not change when AUTO switches between DC and AC, `func_shown`).
     pub fn func(&self) -> u8 {
+
         if self.pw.on {
             return pw::FUNC;
         }
@@ -3675,6 +3819,7 @@ impl Dmm {
     /// configured one, in AUTO the DC or AC mode of the part shown (the
     /// alternation's phase does not matter).
     pub fn shown_mode(&self) -> u8 {
+
         if !self.cpl_auto {
             return self.mode;
         }
@@ -3765,6 +3910,8 @@ impl Dmm {
     /// AC+DC starts in the DC phase, as the stock. 3 = AUTO coupling: the
     /// AC+DC alternation, showing the part it picks (`auto_eval`).
     pub fn set_sub(&mut self, clk: &mut Clock, sub: u8) {
+        #[cfg(feature = "dmm-auto")]
+        self.cancel_smart_auto(clk);
         self.ovl_clear(clk.now_ms());
         let m = self.mode;
         let (dc, r, t) = match m {
@@ -3791,6 +3938,8 @@ impl Dmm {
     /// Enter a stock mode directly (SCPI, BT command 06). Auto range.
     /// 16 / 17 = V / A AC+DC (see `func`).
     pub fn select(&mut self, clk: &mut Clock, mode: u8) {
+        #[cfg(feature = "dmm-auto")]
+        self.cancel_smart_auto(clk);
         self.ovl_clear(clk.now_ms());
         if mode == pw::FUNC {
             if !self.pw.on {
@@ -3957,6 +4106,8 @@ impl Dmm {
     /// ignores writes until its supply is up). The deadline moves at once,
     /// so a host READ? waits for the first reading after the wake.
     pub fn set_suspended(&mut self, clk: &mut Clock, off: bool) {
+        #[cfg(feature = "dmm-auto")]
+        if off { self.cancel_smart_auto(clk); }
         if off != self.suspended {
             self.suspended = off;
             self.wake_at = 0;
@@ -4205,12 +4356,15 @@ impl Dmm {
     }
 
     pub fn press(&mut self, clk: &mut Clock, b: Button) {
+        let was_smart = self.smart_auto_enabled();
+        #[cfg(feature = "dmm-auto")]
+        self.cancel_smart_auto(clk);
         self.ovl_clear(clk.now_ms());
         // Power meter: any function button leaves it; A to the DC A mode of
         // the power meter's current range (a load current may still flow:
         // not the mA shunt of the usual A entry).
         let from_pw = self.pw.on.then(|| pw::iu_ir(self.pw.ik));
-        let same = self.button() == b && from_pw.is_none();
+        let same = !was_smart && self.button() == b && from_pw.is_none();
         let m = self.mode;
         if same && matches!(b, Button::Volt | Button::Amp) {
             // DC -> AC -> AC+DC -> AUTO -> DC (the stock: DC -> AC ->
@@ -4348,6 +4502,8 @@ impl Dmm {
     /// ohm 0 = the 60 ohm range (the stock has no item for it). `None` = AUTO, `Some(255)` =
     /// AUTO+ (V/A only).
     pub fn set_range(&mut self, clk: &mut Clock, item: Option<u8>) {
+        #[cfg(feature = "dmm-auto")]
+        self.cancel_smart_auto(clk);
         self.ovl_clear(clk.now_ms());
         match (self.button(), item) {
             (Button::Volt, None) => {
@@ -4495,6 +4651,9 @@ impl Dmm {
     /// BT command 06 (reverse, FUN_0803c6a8 + FUN_0803c3b4). Returns true if
     /// the function or sub-mode changed (the caller then clears HOLD/REL).
     pub fn apply_mode_byte(&mut self, clk: &mut Clock, b: u8) -> bool {
+        let was_smart = self.smart_auto_enabled();
+        #[cfg(feature = "dmm-auto")]
+        self.cancel_smart_auto(clk);
         // The power meter's own byte (the phone echoing what cmd 09
         // reported) keeps it; any other byte leaves it (`select`).
         if self.pw.on && b == self.mode_byte() {
@@ -4592,7 +4751,7 @@ impl Dmm {
             _ => {}
         }
         self.note_sub();
-        before != (self.button(), self.mode_byte() & 0xC0)
+        was_smart || before != (self.button(), self.mode_byte() & 0xC0)
     }
 
     /// BT command 06 sub-mode 2 = AC+DC (page+9 = s; AC+DC uses the DC HY
@@ -4676,6 +4835,13 @@ impl Dmm {
 
     /// (Re)start measuring in the current mode.
     pub fn start(&mut self, clk: &mut Clock) {
+        #[cfg(feature = "dmm-auto")]
+        if self.smart_auto_enabled() {
+            if self.smart_auto.source_on() { self.smart_source_off(); }
+            self.smart_auto = smart_auto::State::Off;
+            self.mode = 1;
+            self.range = 0;
+        }
         if self.wake_at != 0 && !self.suspended {
             // The rail came up < RAIL_SETTLE_MS ago and the chip ignores
             // writes until its supply is up: a row written now is lost (a
@@ -4761,7 +4927,10 @@ impl Dmm {
         if self.suspended || self.watchdog(clk, now) {
             return None;
         }
-        hy::beeper_sync(); // a volume change while in continuity
+        hy::beeper_sync(); // a volume change while the comparator drives CMP
+        #[cfg(feature = "dmm-auto")]
+        if self.smart_auto_enabled() && self.smart_auto_poll(clk, now) { return None; }
+
         self.diode_beep(now);
         // AC+DC: the stock runs the frequency counter at the top of the ACV /
         // DCV / DCmV / DCA cases, before its settle check (ACDC_FREQ_RESTART;
@@ -5187,7 +5356,7 @@ impl Dmm {
                 } else if self.acdc_down(now, vet && !hold && mag < 0.1 * lim / ov) {
                     if r > 0 {
                         self.set(clk, 1, r as i8 - 1, 250);
-                    } else if self.v_auto & 2 != 0 {
+                    } else if self.v_auto & 2 != 0 && !self.smart_auto_enabled() {
                         self.set(clk, 3, 1, 450);
                     }
                 }
@@ -6110,6 +6279,7 @@ impl Dmm {
         }
         match self.mode {
             11 => 1,
+            _ if self.smart_auto_enabled() => 1,
             12 if self.beep_class == 0 => 3,
             12 => 2,
             _ => 0,

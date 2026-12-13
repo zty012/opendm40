@@ -1290,6 +1290,21 @@ fn save(out: &str, name: &str) {
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| ".".into());
     host::map_flash();
+    #[cfg(feature = "dmm-auto")]
+    if std::env::args().nth(2).as_deref() == Some("--dmm-auto") {
+        host::reset(0);
+        for (i, want) in [7, 0, 1, 2, 3, 4, 5, 6].into_iter().enumerate() {
+            for x in (i * 60)..((i + 1) * 60) {
+                assert_eq!(ui::button_hit(x as u16, ui::BTN_Y), Some(want));
+                assert_eq!(ui::button_hit(x as u16, ui::BTN_Y - 1), None);
+            }
+        }
+        ui::set_smart_auto_selected(true);
+        let mut dv = ui::DmmView::new();
+        dv.draw_static(dmm::Button::Volt, 1, false, false);
+        host::save_ppm(&format!("{out}/dmm-auto.ppm"), 1);
+        return;
+    }
     // `main <out> --stock <dir>`: only the replica scope scenes, 1x, for the
     // pixel diff against tools/stock-ui (stock-diff.sh).
     // `main <out> --readme`: only the README screens (readme.rs), 1x.

@@ -828,6 +828,11 @@ impl App {
 
     #[inline(never)] // not inlined into its many callers (region B)
     fn show(&mut self, v: View, clk: &mut Clock) {
+        #[cfg(feature = "dmm-auto")]
+        if v != View::Dmm && self.dmm.smart_auto_enabled() {
+            self.dmm.cancel_smart_auto(clk);
+            self.host_func_changed();
+        }
         if v != self.view && self.view == View::Scope && self.scope.wave_on() && crate::hy3131::streaming() {
             // Leaving the live wave view: the stream stops first (main.rs,
             // WaveReq::Stop, then `wave_exit_done` shows `v`). Until then
@@ -935,6 +940,7 @@ impl App {
         self.draw_state();
         match self.view {
             View::Dmm => {
+                ui::set_smart_auto_selected(self.dmm.smart_auto_enabled());
                 self.dmm_view.power = self.dmm.pw.on;
                 self.pw_btn_glyph();
                 self.dmm_view.draw_static(self.dmm.button(), self.dmm.shown_mode(), self.dmm.sub() == 2 || self.dmm.pw.on, self.dmm.ohm_var() == 1);
@@ -1257,7 +1263,20 @@ impl App {
     /// sub-mode; then the common function-change path (`func_changed`, as
     /// `select_func`).
     fn press_func(&mut self, clk: &mut Clock, i: usize) {
+        #[cfg(feature = "dmm-auto")]
+        if i == ui::BTN_N {
+            if !self.logger_busy && !crate::fastlog::active() && !crate::csvlog::active() && !self.dmm.smart_auto_enabled() {
+                self.dmm.enter_smart_auto(clk);
+                self.host_func_changed();
+            }
+            return;
+        }
         if Button::ALL[i] == Button::Power {
+            #[cfg(feature = "dmm-auto")]
+            if self.dmm.smart_auto_enabled() {
+                self.dmm.cancel_smart_auto(clk);
+                self.host_func_changed();
+            }
             // Active: Dmm::press cycles the coupling (as V / A their DC / AC /
             // AC+DC). Else the wiring dialog until it was confirmed once (owner: no
             // nagging; MF > Power Settings > Wiring shows it again).
@@ -2093,6 +2112,10 @@ impl App {
     /// first settled reading (Meter::set_hold) shows `prov` with the HOLD
     /// label until that reading comes.
     pub(crate) fn shown_reading(&self) -> Option<Reading> {
+        if self.dmm.smart_auto_enabled() && self.dmm.beeping() != 0 {
+            return self.dmm.placeholder(); // no DC conversion while SHORT is shown
+        }
+
         let hs = self.meter.hold_state();
         let free = matches!(hs, 0 | 2) || (hs == 1 && self.meter.shown().is_none());
         if let Some(p) = self.prov.filter(|_| free && !self.meter.rel_active()) {
@@ -2273,6 +2296,7 @@ impl App {
         // between V and mV (modes 2 / 3 <-> 0 / 1) are no settings change
         // (setfile.rs: a save per change).
         let f = match self.dmm.func() {
+            _ if self.dmm.smart_auto_enabled() => 1,
             f @ (2 | 3) => f - 2,
             f => f,
         };

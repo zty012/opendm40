@@ -1331,7 +1331,8 @@ fn run(mut clk: Clock, app: &'static mut app::App) -> ! {
                             // whose current phase is a plain mode), the power
                             // meter, ohm, cap, freq, temp (logger::Logger::mode_ok).
                             let m = app.dmm.mode();
-                            let alt = matches!(app.dmm.func(), 16 | 17 | dmm::FUNC_V_AUTO | dmm::FUNC_A_AUTO) || app.dmm.pw.on;
+                            let alt = matches!(app.dmm.func(), 16 | 17 | dmm::FUNC_V_AUTO | dmm::FUNC_A_AUTO)
+                                || app.dmm.pw.on || app.dmm.smart_auto_enabled();
                             if !alt && logger::Logger::mode_ok(logger.ad2(), m) {
                                 app.dmm_power(&mut clk);
                                 // Guarantee the full row is applied before the
@@ -1944,7 +1945,14 @@ fn run(mut clk: Clock, app: &'static mut app::App) -> ! {
             mark(4, &mut ts);
             prof::enter(prof::DMM);
             if !busy {
-                if let Some(raw) = app.dmm.poll(&mut clk) {
+                #[cfg(feature = "dmm-auto")]
+                let was_smart_auto = app.dmm.smart_auto_enabled();
+                let reading = app.dmm.poll(&mut clk);
+                #[cfg(feature = "dmm-auto")]
+                if was_smart_auto && !app.dmm.smart_auto_enabled() {
+                    app.host_func_changed();
+                }
+                if let Some(raw) = reading {
                     if raw.prov {
                         // A value a gate still holds: drawn dimmed only.
                         app.provisional(raw, can_draw);
@@ -2280,6 +2288,7 @@ fn fast_req(app: &mut app::App, logger: &mut logger::Logger, r: app::FastReq, no
 /// began (LOG:DEST DISK), None = start the host session (the caller).
 #[inline(never)] // .cold (link-native.x): once per session
 fn log_on_check(app: &mut app::App, logger: &mut logger::Logger, disk: bool, dur_s: u32, trusted: bool) -> Option<&'static str> {
+    if app.dmm.smart_auto_enabled() { return Some("Settings conflict"); }
     let hz = fast_next_hz(logger, logger.ad2());
     if (logger.wave() && logger.active()) || fastlog::active() || app.scope.log_on() {
         // The DMM wave view owns the AD2 stream / a disk session runs / the
