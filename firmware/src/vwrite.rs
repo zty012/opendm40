@@ -1,5 +1,5 @@
 //! Host writes on the generated USB volume (vdisk.rs): delete from the PC
-//! and the drag-and-drop firmware update.
+//! the drag-and-drop firmware update, and the custom boot image.
 //!
 //! Mode (decisions-2026-10-22 #6): the volume is READ-ONLY by default
 //! ("Files live": the WP bit set, every WRITE fails 07/27/00, a new
@@ -41,7 +41,8 @@
 //!   * FAT entries of free clusters (the host allocates; `pair`), host
 //!     entries in free root slots: an 8.3 entry DM40*.BIN (a regular file,
 //!     start cluster free, at most upload::MAX bytes), long-name entries,
-//!     0xE5 marks over them (raw 32-byte records, `rec`);
+//!     BOOT.BMP (24-bit BMP, see bootimage.rs), and 0xE5 marks over them
+//!     (raw 32-byte records, `rec`);
 //!   * data in free clusters: staged in free clusters of the SPI disk
 //!     (`stage`, SPI FAT untouched; while a staging is active it owns the
 //!     SPI disk like a DBG:UPLOAD, upload::busy), served back on reads.
@@ -59,6 +60,9 @@
 //! deleted; data -> FAT -> directory) and the meter asks "Install?"
 //! (dialog.rs; Yes = DBG:UPDATE, No / timeout = DM40FW.BIN deleted). A
 //! power cut before the commit leaves only unlinked data in free clusters.
+//!
+//! BOOT.BMP is imported after unmount or eject, never on a quiet timeout
+//! or a bus reset. Its entire chain must be present in the staging.
 //!
 //! Session: while the host has the medium locked (PREVENT: Linux / macOS
 //! mount) the layout is frozen (`frozen`): no device-side change and no
@@ -213,6 +217,9 @@ struct W {
     /// The host ended the session (the Allow) while a firmware file was
     /// not checked yet: the time it did (0 = no end pending; `release`).
     end_at: u64,
+    /// A host unmount/eject has ended this upload. Import in the main loop.
+    image_pending: bool,
+    image_result: ImageStatus,
     /// Temp files made this session; the leftover ones were deleted (boot);
     /// a delete of the temp files is due (session end).
     parks: u8,
@@ -242,6 +249,8 @@ static mut W0: W = W {
     done: (0, 0, 0, 0),
     ver: 0,
     end_at: 0,
+    image_pending: false,
+    image_result: ImageStatus::None,
     parks: 0,
     purged: false,
     purge: false,
@@ -395,7 +404,7 @@ pub fn staged_read(c: u32, s: u32, b: &mut [u8]) -> bool {
 /// `last_error` says why.
 pub fn write(lba: u32, d: &[u8]) -> bool {
     let w = w();
-    let r = if !w.rw { Err(E_REFUSED) } else { classify(lba, d) };
+    let r = if !w.rw { Err(E_REFUSED) } else if w.image_pending { Err(E_BUSY) } else { classify(lba, d) };
     match r {
         Ok(changed) => {
             w.last = w.now.max(1);
@@ -577,6 +586,14 @@ fn update_name(e: &[u8]) -> bool {
     e[..4].eq_ignore_ascii_case(b"DM40") && e[8..11].eq_ignore_ascii_case(b"BIN")
 }
 
+fn image_name(e: &[u8]) -> bool {
+    e[..11].eq_ignore_ascii_case(b"BOOT    BMP")
+}
+
+fn image_record(w: &W) -> Option<Rec> {
+    w.rec.iter().copied().find(|r| r.slot != 0 && r.e[11] & 0x18 == 0 && image_name(&r.e))
+}
+
 /// A cluster the host may own: free in the model, freed or taken by it.
 fn host_cluster(c: u32) -> bool {
     match vdisk::owner(c) {
@@ -682,7 +699,9 @@ fn rec_ok(idx: usize, d: &[u8], base: usize) -> bool {
     }
     let mut nm = [0u8; 32];
     let n = long_name(idx, d, base, &mut nm);
-    housekeeping(&nm[..n]) || (h[11] & 0x10 == 0 && update_name(h) && le32o(h, 0x1C) <= crate::upload::MAX)
+    let size = le32o(h, 0x1C);
+    housekeeping(&nm[..n]) || (h[11] & 0x10 == 0
+        && ((update_name(h) && size <= crate::upload::MAX) || (image_name(h) && size <= crate::bootimage::MAX_BMP)))
 }
 
 fn root(s: u32, d: &[u8], g: &[u8]) -> R {
@@ -906,18 +925,22 @@ pub fn poll(now: u64, blocked: bool) {
     BLOCKED.store(blocked, core::sync::atomic::Ordering::Relaxed);
     let mounted = crate::msc::host_mounted();
     w.locks |= mounted;
-    // A session end held back for a firmware check (`release`): once the
+    // A session end held back for an import (`release`): once the
     // file was decided (committed / bad) or after END_WAIT_MS. A host that
     // mounted again meanwhile keeps the session (its next Allow ends it).
-    if w.end_at != 0 && (!fw_unchecked(w) || now.saturating_sub(w.end_at) >= END_WAIT_MS) {
+    if w.end_at != 0 && ((!w.image_pending && !fw_unchecked(w)) || now.saturating_sub(w.end_at) >= END_WAIT_MS) {
+        if w.image_pending {
+            w.image_pending = false;
+            w.image_result = ImageStatus::Disk;
+        }
         w.end_at = 0;
         if !mounted {
             release_all(false);
             dlog::set_stale();
         }
     }
-    if w.session && !w.locks && !mounted && now.saturating_sub(w.last) >= QUIET_MS {
-        release();
+    if w.session && !w.locks && !mounted && now.saturating_sub(w.last) >= QUIET_MS && image_record(w).is_none() {
+        finish_session(false);
         dlog::set_stale();
     }
     if !spi_free() || crate::msc::HOST_WRITING.load(core::sync::atomic::Ordering::Relaxed) {
@@ -985,6 +1008,17 @@ pub fn poll(now: u64, blocked: bool) {
             finalize(dev, &chain[..n], size);
             return;
         }
+    }
+    if w.image_pending {
+        #[cfg(target_os = "none")]
+        if crate::hy3131::streaming() || crate::scope::LOG_LIVE.load(core::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let result = import_image(dev);
+        let w = self::w();
+        w.image_pending = false;
+        w.image_result = result;
+        return;
     }
     // 4. An idle staging: parked in a temp file, the SPI disk free again.
     if w.staging && now.saturating_sub(w.stage_t) >= PARK_MS && !park(dev) {
@@ -1128,6 +1162,85 @@ fn complete(start: u32, size: u32) -> Option<([u8; NST], usize)> {
         }
     }
     Some((chain, n))
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum ImageStatus {
+    None = 0, // W0 is zeroed at boot.
+    Saved,
+    Invalid,
+    Disk,
+}
+
+pub fn take_image_status() -> ImageStatus {
+    core::mem::replace(&mut w().image_result, ImageStatus::None)
+}
+
+/// Read a complete staged file by physical cluster. Zero blocks need no
+/// SPI allocation. Unlike USB reads, propagate any flash read error.
+#[inline(never)]
+fn import_image(dev: &mut dyn BlockDevice) -> ImageStatus {
+    use crate::bootimage::{Bmp, Store};
+    let Some(r) = image_record(w()) else { return ImageStatus::Invalid };
+    let size = le32o(&r.e, 0x1c);
+    let Some((chain, n)) = complete(le16o(&r.e, 0x1a) as u32, size) else { return ImageStatus::Invalid };
+    let mut raw = dlog::disk();
+    let Some(g) = dlog::geometry(&mut raw) else { return ImageStatus::Disk };
+    if g.cb != BLK as u32 {
+        return ImageStatus::Disk;
+    }
+    let mut physical = [0u16; NST * BPC];
+    for (out, &i) in physical.chunks_exact_mut(BPC).zip(&chain[..n]) {
+        let st = w().st[i as usize];
+        out.copy_from_slice(&{ st.blk });
+    }
+    let mut read = |mut off: u32, mut out: &mut [u8]| {
+        while !out.is_empty() {
+            let sc = physical[off as usize / BLK];
+            let within = off % BLK as u32;
+            let len = (BLK - within as usize).min(out.len());
+            let (head, rest) = out.split_at_mut(len);
+            if sc == 0 {
+                head.fill(0);
+            } else if !raw.read_at(g.data + (sc as u32 - 2) * g.cb + within, head) {
+                return false;
+            }
+            off += len as u32;
+            out = rest;
+        }
+        true
+    };
+    let Some(bmp) = Bmp::parse(size, &mut read) else { return ImageStatus::Invalid };
+    let store = Store::locate(dev).or_else(|| {
+        // Pin the unlinked upload blocks before the allocator creates the slots.
+        if w().staging && !park(dev) {
+            return None;
+        }
+        Store::create(dev)
+    });
+    let saved = store.is_some_and(|store| store.save(dev, bmp, &mut read));
+    dlog::set_stale();
+    if saved { ImageStatus::Saved } else { ImageStatus::Disk }
+}
+
+#[cfg(target_os = "none")]
+#[inline(never)]
+pub fn reset_image() -> Result<(), &'static str> {
+    if !spi_free() || staging() || w().image_pending
+        || crate::msc::HOST_WRITING.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        return Err("Disk busy");
+    }
+    let dev = crate::upload::spi();
+    if !dev.present() {
+        return Err("No disk");
+    }
+    if crate::bootimage::Store::locate(dev).is_some_and(|store| !store.reset(dev)) {
+        return Err("Boot image reset failed");
+    }
+    dlog::set_stale();
+    Ok(())
 }
 
 /// Decode one 128-byte block of an update file in place (the inverse of
@@ -1332,6 +1445,7 @@ pub fn release_all(reset: bool) -> bool {
     w.last = 0;
     w.done = (0, 0, 0, 0);
     w.end_at = 0;
+    w.image_pending = false;
     if reset {
         w.locks = false;
     }
@@ -1345,8 +1459,15 @@ pub fn release_all(reset: bool) -> bool {
 /// it, at most END_WAIT_MS (the layout stays frozen meanwhile): dropping
 /// the records first would drop the staged file and the install with it.
 pub fn release() -> bool {
+    finish_session(true)
+}
+
+fn finish_session(safe: bool) -> bool {
     let w = w();
-    if fw_unchecked(w) {
+    if safe && w.end_at == 0 && image_record(w).is_some() {
+        w.image_pending = true;
+    }
+    if w.image_pending || fw_unchecked(w) {
         if w.end_at == 0 {
             w.end_at = w.now.max(1);
         }

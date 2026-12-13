@@ -1040,6 +1040,7 @@ impl App {
                 vals[ui::S_ACC as usize] = if self.dmm_view.acc_on { "ON" } else { "OFF" };
                 vals[ui::S_OHM_NEG as usize] = if self.dmm.ohm_neg { "ON" } else { "OFF (stock)" };
                 vals[ui::S_REMEMBER as usize] = if self.mode_remember { "ON" } else { "OFF" };
+                vals[ui::S_BOOT_IMAGE as usize] = "Use default";
                 ui::settings(self.set_tab, &vals);
             }
             View::Gallery => crate::gallery::get().draw(),
@@ -1859,7 +1860,15 @@ impl App {
                     self.beep(now, 150);
                 }
                 Some(false) => self.toast(now, crate::dialog::FW_BAD, false),
-                None => {}
+                None => {
+                    use crate::vwrite::ImageStatus;
+                    match crate::vwrite::take_image_status() {
+                        ImageStatus::None => {}
+                        ImageStatus::Saved => self.toast(now, "Boot image saved", true),
+                        ImageStatus::Invalid => self.toast(now, "Invalid BOOT.BMP", false),
+                        ImageStatus::Disk => self.toast(now, "Could not save boot image", false),
+                    }
+                }
             }
         }
         if self.view == View::Settings && self.set_tab == ui::TAB_OTHER && self.usb_ro_drawn != usb_ro() {
@@ -4216,6 +4225,14 @@ impl App {
                     }
                     ui::S_BT => self.bt_on = !self.bt_on,
                     ui::S_START => self.start_page = (self.start_page + 1) % 4,
+                    #[cfg(feature = "vdisk")]
+                    ui::S_BOOT_IMAGE => {
+                        let (text, ok) = match crate::vwrite::reset_image() {
+                            Ok(()) => ("Default boot image", true),
+                            Err(text) => (text, false),
+                        };
+                        self.toast(clk.now_ms(), text, ok);
+                    }
                     ui::S_RAILS => {
                         let b = !self.rails_both;
                         self.set_rails_both(b, clk);

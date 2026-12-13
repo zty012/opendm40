@@ -397,6 +397,12 @@ pub fn write_file(dev: &mut dyn BlockDevice, name: [u8; 11], src: &dyn Source) -
     run_inner(dev, &[F { name, src }], false)
 }
 
+/// Allocate a private file once without replacing a conflicting entry.
+#[cfg(feature = "vdisk")]
+pub(crate) fn create_file(dev: &mut dyn BlockDevice, name: [u8; 11], src: &dyn Source) {
+    run_inner(dev, &[F { name, src }], true);
+}
+
 /// Where root file `name` (8.3, upper case; the first live non-directory
 /// entry, as `write_file` finds it) lies: (first data block, blocks per
 /// cluster, file size, clusters), its chain through FAT 1 into `out`.

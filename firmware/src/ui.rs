@@ -3274,22 +3274,24 @@ pub const S_OHM_NEG: u8 = 22;
 /// stock): ON restarts the multimeter after a power-off as it was (app.rs
 /// `restore`).
 pub const S_REMEMBER: u8 = 23;
+/// Restore the default startup screen.
+pub const S_BOOT_IMAGE: u8 = 24;
 /// Number of settings (the value array's length).
-pub const SET_N: usize = 24;
+pub const SET_N: usize = 25;
 
 /// Row labels by id. In the Scope section without the "Scope" prefix.
 pub const SET_NAMES: [&str; SET_N] = [
     "Dim screen", "Shutdown", "Backlight", "Key/alert volume", "Bluetooth", "Start page", "Analog power",
     "DMM rate", "Smoothing", "DMM row", "Temp unit", "Swipe", "Press effect", "Tap step", "Help", "Jack alerts",
     "Danger alarm", "USB disk", "Burden voltage", "Device info", "Touch test", "Accuracy", "Negative ohm",
-    "Mode Remember",
+    "Mode Remember", "Reset boot image",
 ];
 
 /// The sections: tab name, rows (ids, top to bottom; at most SET_ROWS_MAX).
 /// "Other" as the stock's Other Settings (USB, Bluetooth, Mode Remember
 /// there) with its Device section and our help / touch test pages.
 pub const SET_TABS: [(&str, &[u8]); 6] = [
-    ("Display", &[S_BACKLIGHT, S_DIM, S_START, S_DMM_ROW]),
+    ("Display", &[S_BACKLIGHT, S_DIM, S_START, S_DMM_ROW, #[cfg(any(feature = "vdisk", test))] S_BOOT_IMAGE]),
     ("Alerts", &[S_VOLUME, S_ALARM, S_JACK]),
     ("Power", &[S_SHUTDOWN, S_RAILS, S_REMEMBER]),
     ("Multimeter", &[S_RATE, S_SMOOTH, S_TEMP_UNIT, S_BURDEN, S_ACC, S_OHM_NEG]),

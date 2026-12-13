@@ -288,6 +288,8 @@ mod setfile;
 mod vdisk;
 #[path = "../../src/vwrite.rs"]
 mod vwrite;
+#[path = "../../src/bootimage.rs"]
+mod bootimage;
 
 /// Memory map for vdisk's reader: (address, bytes).
 static MEM: std::sync::OnceLock<Vec<(u32, Vec<u8>)>> = std::sync::OnceLock::new();
@@ -498,6 +500,10 @@ impl msc::BlockDevice for SpiDev {
 ///                reset: the captured layouts stay as they are)
 ///   D            -> the meter's dialog: 0 none, 1 "install?", 2 "not an
 ///                update file" (vwrite::take_dialog)
+///   C n          fail before the n-th subsequent changing SPI block write (0-based)
+///   J            -> boot image status: 0 none, 1 saved, 2 invalid, 3 disk error
+///   K 0|1        0: draw the stored image (bool + RGB565 pixels if true);
+///                1: reset to the default image (bool)
 ///   A 0|1        answer the dialog (No / Yes)
 ///   I            -> 1 if Yes was answered (install: zero marker + reset)
 ///   S            save the SPI image to <spi.img>.out
@@ -582,6 +588,24 @@ fn vserve(a: &[String]) {
                 Some(true) => 1,
                 Some(false) => 2,
             },
+            b'C' => {
+                let dev = unsafe { &mut *devp };
+                dev.cut = Some(dev.writes + arg as usize);
+            }
+            b'J' => reply[0] = vwrite::take_image_status() as u8,
+            b'K' => {
+                let dev = unsafe { &mut *devp };
+                let store = bootimage::Store::locate(dev);
+                if arg == 1 {
+                    reply[0] = store.is_none_or(|store| store.reset(dev)) as u8;
+                } else {
+                    let pixels = std::cell::RefCell::new(Vec::new());
+                    reply[0] = store.is_some_and(|store| {
+                        store.draw(dev, || pixels.borrow_mut().clear(), |p| pixels.borrow_mut().extend_from_slice(&p.to_le_bytes()))
+                    }) as u8;
+                    if reply[0] != 0 { reply.extend(pixels.into_inner()); }
+                }
+            }
             b'A' => vwrite::answer(arg != 0),
             b'I' => reply[0] = vwrite::take_install() as u8,
             b'S' => save(&format!("{}.out", a[1]), &SPI.lock().unwrap()),

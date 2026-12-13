@@ -1486,6 +1486,8 @@ fsck.fat -n $W/sf2.img >/dev/null || { echo "FAIL: setfile wrongsize: fsck"; exi
 mdir -i $W/sf2.img :: | grep -qE "^_SETTING BIN +8192" || { echo "FAIL: setfile wrongsize: size"; exit 1; }
 echo "ok: setfile"
 
+python3 -I bootimage_test.py "$W/t"
+
 echo "=== vwrite: host writes on the USB volume (delete from the PC, drag-and-drop firmware update)"
 # vwrite_test.py: mtools-made sector diffs written through vserve (main.rs)
 # in several orders, fsck + file checks of the SPI disk after each scenario,

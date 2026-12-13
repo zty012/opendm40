@@ -1128,7 +1128,7 @@ pub fn set_vals(over: &[(u8, &'static str)]) -> Vec<&'static str> {
         (ui::S_SMOOTH, "OFF"), (ui::S_DMM_ROW, "Bargraph"), (ui::S_TEMP_UNIT, "\u{2103} (Celsius)"), (ui::S_SWIPE, "Off (stock)"),
         (ui::S_PRESS, "ON"), (ui::S_TAP_STEP, "Corners"), (ui::S_JACK, "ON"), (ui::S_ALARM, "Loud"),
         (ui::S_USB, ui::usb_disk_name(true, true)), (ui::S_BURDEN, "OFF (stock)"), (ui::S_ACC, "ON"), (ui::S_OHM_NEG, "OFF (stock)"),
-        (ui::S_REMEMBER, "OFF"),
+        (ui::S_REMEMBER, "OFF"), (ui::S_BOOT_IMAGE, "Use default"),
     ] {
         v[id as usize] = t;
     }
@@ -1361,6 +1361,22 @@ fn main() {
             5 => save(&out, "splash"),
             _ => {}
         }
+    }
+
+    // The custom image stays untouched outside the corner, on both a
+    // bright and a dark background, through all steps and the slow note.
+    for bg in [0xffff, 0x0000] {
+        host::reset(bg);
+        splash::draw_custom_overlay();
+        for _ in 0..splash::STEPS {
+            splash::step();
+        }
+        let outside = |x, y| !(392..472).contains(&x) || !(306..312).contains(&y);
+        assert!(emu().fb.iter().enumerate().all(|(i, &p)| !outside(i % 480, i / 480) || p == bg));
+        splash::note();
+        let outside = |x, y| !(314..472).contains(&x) || !(284..312).contains(&y);
+        assert!(emu().fb.iter().enumerate().all(|(i, &p)| !outside(i % 480, i / 480) || p == bg));
+        ck.check(&format!("splash/custom/{bg:04x}"), &[("screen", Bx::new(0, 0, 480, 320))]);
     }
 
     // 0. Stock-replica scope page: every reference scene (text collisions),

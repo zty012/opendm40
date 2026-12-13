@@ -19,6 +19,7 @@ use crate::ui::{BG, DIM, FG, SEL};
 const TOP: i16 = 84;
 /// Progress bar: outer frame x, y, w, h (1 px DIM frame, 1 px gap).
 const BAR: (i16, i16, i16, i16) = (160, TOP + 114, 160, 8);
+const CUSTOM_BAR: (i16, i16, i16, i16) = (lcd::W as i16 - 88, lcd::H as i16 - 14, 80, 6);
 /// `note`'s two lines: named statics, so they are region C data (a string
 /// literal's section has no module path: region B).
 /// At most 48 characters each (stockfont `label`'s MAXG).
@@ -37,12 +38,28 @@ static STEP: AtomicU8 = AtomicU8::new(0);
 /// The splash is up and `note` not drawn yet.
 #[cfg_attr(target_os = "none", link_section = ".sram_bss")]
 static NOTE_DUE: AtomicBool = AtomicBool::new(false);
+static CUSTOM: AtomicBool = AtomicBool::new(false);
 
 /// Draw the splash and light the backlight (at the backup-SRAM record's
 /// level, else the default 55 %; App::new sets the saved level again).
 #[cfg(not(test))]
 pub fn show() {
-    draw();
+    #[cfg(feature = "vdisk")]
+    let custom = {
+        let dev = crate::upload::spi();
+        crate::bootimage::Store::locate(dev).is_some_and(|store| {
+            store.draw(dev, || lcd::set_window(0, 0, lcd::W - 1, lcd::H - 1), lcd::data_panel)
+        })
+    };
+    #[cfg(not(feature = "vdisk"))]
+    let custom = false;
+    #[cfg(feature = "vdisk")]
+    if custom {
+        draw_custom_overlay();
+    }
+    if !custom {
+        draw();
+    }
     crate::persist::init();
     // The record's word 1 (App::restore) without the CRC check: a torn
     // record only sets this level until App::new; persist::load would pull
@@ -53,6 +70,8 @@ pub fn show() {
 
 /// The splash with an empty bar (tools/ui-render draws it too).
 pub fn draw() {
+    CUSTOM.store(false, Ordering::Relaxed);
+    STEP.store(0, Ordering::Relaxed);
     NOTE_DUE.store(true, Ordering::Relaxed);
     lcd::fill_rect(0, 0, lcd::W, lcd::H, BG);
     sf::label(sf::ASCII26, rect(0, TOP, lcd::W as i16, 30), "opendm40", FG, BG, 8, 1);
@@ -64,7 +83,19 @@ pub fn draw() {
     let ver = core::str::from_utf8(&b[..1 + n]).unwrap_or("");
     sf::label(sf::ASCII26, rect(0, TOP + 32, lcd::W as i16, 30), ver, DIM, BG, 8, 1);
     sf::label(sf::ASCII26, rect(0, TOP + 74, lcd::W as i16, 30), "Loading...", DIM, BG, 8, 1);
-    let (x, y, w, h) = BAR;
+    bar_frame(BAR);
+}
+
+/// The image is already on the panel. Draw only the corner overlay.
+#[cfg(any(feature = "vdisk", test))]
+pub fn draw_custom_overlay() {
+    CUSTOM.store(true, Ordering::Relaxed);
+    STEP.store(0, Ordering::Relaxed);
+    NOTE_DUE.store(true, Ordering::Relaxed);
+    bar_frame(CUSTOM_BAR);
+}
+
+fn bar_frame((x, y, w, h): (i16, i16, i16, i16)) {
     lcd::fill_rect(x as u16, y as u16, w as u16, h as u16, DIM);
     lcd::fill_rect(x as u16 + 1, y as u16 + 1, w as u16 - 2, h as u16 - 2, BG);
 }
@@ -73,7 +104,7 @@ pub fn draw() {
 pub fn step() {
     let n = (STEP.load(Ordering::Relaxed) + 1).min(STEPS);
     STEP.store(n, Ordering::Relaxed);
-    let (x, y, w, h) = BAR;
+    let (x, y, w, h) = if CUSTOM.load(Ordering::Relaxed) { CUSTOM_BAR } else { BAR };
     let inner = w - 4;
     let fill = inner * n as i16 / STEPS as i16;
     lcd::fill_rect(x as u16 + 2, y as u16 + 2, fill as u16, h as u16 - 4, SEL);
@@ -83,6 +114,12 @@ pub fn step() {
 #[inline(never)]
 pub fn note() {
     if !NOTE_DUE.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    if CUSTOM.load(Ordering::Relaxed) {
+        let (x, y) = (lcd::W as i16 - 166, CUSTOM_BAR.1 - 22);
+        lcd::fill_rect(x as u16, y as u16, 158, 20, BG);
+        sf::label(NOTE_FONT, rect(x, y, 158, 20), "Copying files", FG, BG, 4, 1);
         return;
     }
     for (i, t) in [&NOTE1[..], &NOTE2[..]].into_iter().enumerate() {

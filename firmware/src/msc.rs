@@ -715,6 +715,12 @@ fn handle<B: UsbBus>(
             *sense = SENSE_OK;
             cmd.pass(0)
         }
+        // SYNCHRONIZE CACHE(10): writes are already on the SPI flash or
+        // reflected in the generated volume. This is not an unmount.
+        ScsiCommand::Unknown { cmd: 0x35 } => {
+            *sense = SENSE_OK;
+            cmd.pass(0)
+        }
         // START STOP UNIT. LoEj = 1: eject (Start = 0) / load (Start = 1) the medium
         // (module text); LoEj = 0 (a plain stop / start), a power condition
         // (CB[4] bits 7..4) or a CBW not found exactly once: nothing else.
@@ -731,6 +737,11 @@ fn handle<B: UsbBus>(
                         u.store(true, o);
                     }
                     e.store(!load, o);
+                    #[cfg(feature = "vdisk")]
+                    if !load && dev.media_change_immediate() {
+                        LOCKED[lun as usize].store(false, o);
+                        crate::vdisk::on_unlock();
+                    }
                 }
             }
             *sense = SENSE_OK;

@@ -1329,6 +1329,8 @@ fn readme(base: usize, out: &mut [u8]) -> u32 {
     w.s(b"SHOTS\\  screenshots (BMP)\r\n");
     w.s(b"INFO\\   calibration, chip data, FIRMWARE.BIN (read-only)\r\n");
     w.s(b"DEBUG\\  SPIFLASH.BIN, the internal storage (read-only)\r\n\r\n");
+    w.s(b"Custom boot image: in PC can edit mode, copy BOOT.BMP here\r\n");
+    w.s(b"(480 x 320, 24-bit, uncompressed). Eject and wait for the meter.\r\n\r\n");
     w.s(b"Manual: https://github.com/opendm40/opendm40/blob/main/docs/manual/README.md\r\n");
     debug_assert!(w.n + 2 <= README_LEN);
     while w.n + 2 < README_LEN {

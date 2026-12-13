@@ -2259,7 +2259,8 @@ Set in **Settings > Other > USB disk**.
   the folder in the file manager (F5) to see them.
 - **PC can edit**: you can delete files in `LOGS/`, `SCOPE/` and `SHOTS/`
   from the computer, and copy a firmware update file into the top folder
-  ([Update](#update)). New files from the meter appear only after an eject
+  ([Update](#update)) or set a [custom boot image](#set-a-custom-boot-image).
+  New files from the meter appear only after an eject
   or a re-plug. Nothing else can be changed: other files copied onto the
   drive are gone at the next eject or re-plug, and `INFO/` and `DEBUG/` stay
   read-only.
@@ -2271,6 +2272,15 @@ always starts in **Files live**.
 A file manager usually moves a deleted file to the trash. A file moved to
 the trash is deleted on the meter at the eject, unless you take it out of
 the trash before; the trash itself is not kept on the meter.
+
+#### Set a custom boot image
+
+1. Save your image as an uncompressed 24-bit BMP, 480 × 320 pixels. Name it `BOOT.BMP`.
+2. Select **PC can edit** in **Settings > Other > USB disk**, then reconnect the cable.
+3. Copy `BOOT.BMP` to the top folder of **DM40**. Safely eject the drive, then leave the cable connected until the meter shows **Boot image saved**.
+4. Restart the meter. Your image fills the screen, and loading information appears in the lower-right corner.
+
+An invalid or incomplete file does not replace the current image. The upload file does not stay on the USB drive. To restore the default image, select **Settings > Display > Reset boot image**.
 
 #### Copying DEBUG/SPIFLASH.BIN on Linux
 

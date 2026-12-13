@@ -2585,6 +2585,8 @@ mod diskbuf;
 mod vdisk;
 #[cfg(feature = "vdisk")]
 mod vwrite;
+#[cfg(feature = "vdisk")]
+mod bootimage;
 mod dialog;
 mod screenshot;
 mod scope_csv;
