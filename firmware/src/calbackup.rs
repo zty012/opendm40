@@ -160,6 +160,11 @@ pub trait Source {
     /// Must return the same bytes every time (the writer reads them twice:
     /// to write and to verify).
     fn fill(&self, off: u32, buf: &mut [u8]);
+    /// Staged USB files can fail a flash read. Abort before linking the data.
+    fn try_fill(&self, off: u32, buf: &mut [u8]) -> bool {
+        self.fill(off, buf);
+        true
+    }
     /// CRC-32 of the whole contents (vdisk.rs BACKUP.TXT).
     fn crc(&self) -> u32 {
         let mut t = [0u8; 256];
@@ -399,8 +404,8 @@ pub fn write_file(dev: &mut dyn BlockDevice, name: [u8; 11], src: &dyn Source) -
 
 /// Allocate a private file once without replacing a conflicting entry.
 #[cfg(feature = "vdisk")]
-pub(crate) fn create_file(dev: &mut dyn BlockDevice, name: [u8; 11], src: &dyn Source) {
-    run_inner(dev, &[F { name, src }], true);
+pub(crate) fn create_file(dev: &mut dyn BlockDevice, name: [u8; 11], src: &dyn Source) -> Result {
+    run_inner(dev, &[F { name, src }], true)
 }
 
 /// Where root file `name` (8.3, upper case; the first live non-directory
@@ -620,7 +625,7 @@ fn walk(dev: &mut dyn BlockDevice, v: &Vol, start: u32, size: u32, data: &dyn So
                     return None;
                 }
                 let end = (off + BLK).min(len);
-                data.fill(off as u32, &mut tmp[..end - off]);
+                if !data.try_fill(off as u32, &mut tmp[..end - off]) { return None; }
                 if buf[..end - off] != tmp[..end - off] {
                     equal = false;
                     break;
@@ -802,7 +807,7 @@ fn run_inner(dev: &mut dyn BlockDevice, files: &[F], missing_only: bool) -> Resu
                 if end - off < BLK && !dev.read_block(lba, buf) {
                     return res;
                 }
-                d.fill(off as u32, &mut buf[..end - off]);
+                if !d.try_fill(off as u32, &mut buf[..end - off]) { return res; }
                 // A file's data is being (re)written: at boot only on the
                 // first start after an update or a calibration change (the
                 // INFO/ mirror, the safety copy, the settings file), which is

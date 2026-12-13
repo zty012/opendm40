@@ -181,6 +181,8 @@ mod fastenc;
 mod fastlog;
 #[path = "../../src/gallery.rs"]
 mod gallery;
+#[path = "../../src/midi.rs"]
+mod midi;
 
 use gesture::Gesture;
 use host::{emu, H, W};
@@ -987,6 +989,72 @@ fn dlg(inp: &str, out: &str) -> bool {
     true
 }
 
+fn midi_play(path: &str) -> bool {
+    use midi::State::*;
+    let mut img = Img::load(path);
+    let g = open(&mut img);
+    tap(g, 50, 80);
+    run(g, &mut img);
+    assert!(matches!(g.test_midi(), (0, 1500, 4, Paused)));
+    assert_eq!(g.midi_output(), None);
+    tap(g, 125, 240);
+    g.poll_at(&mut img, 0);
+    assert_eq!(g.midi_output(), Some((60, 50)));
+    tap(g, 395, 294);
+    g.poll_at(&mut img, 0);
+    assert_eq!(g.midi_output(), Some((60, 100)));
+    assert!(g.midi_drag(300, 294, 0));
+    g.poll_at(&mut img, 40);
+    assert_eq!(g.midi_output(), None);
+    assert!(matches!(g.test_midi(), (40, 1500, 4, Playing)));
+    // A shorter value must erase the old leading digits on a partial repaint.
+    let volume_pixels = || -> Vec<u16> {
+        let fb = &emu().fb;
+        (272..316).flat_map(|y| fb[y * W + 402..y * W + 450].iter().copied()).collect()
+    };
+    let partial = volume_pixels();
+    g.draw();
+    assert!(partial == volume_pixels(), "100% to 0% left stale pixels");
+    assert!(g.midi_drag(300, 294, 269));
+    g.poll_at(&mut img, 40);
+    assert_eq!(g.midi_output(), Some((60, 50)));
+    for now in (50..=500).step_by(50) { g.poll_at(&mut img, now); }
+    assert_eq!(g.midi_output(), Some((67, 50)));
+    tap(g, 125, 240);
+    g.poll_at(&mut img, 550);
+    assert!(matches!(g.test_midi(), (500, 1500, 4, Paused)));
+    assert_eq!(g.midi_output(), None);
+    assert!(g.midi_drag(160, 154, 240));
+    g.poll_at(&mut img, 600);
+    assert!(matches!(g.test_midi(), (750, 1500, 4, Paused)));
+    tap(g, 420, 240);
+    tap(g, 125, 240);
+    g.poll_at(&mut img, 640);
+    assert!(matches!(g.test_midi(), (800, 1500, 5, Playing)));
+    assert_eq!(g.midi_output(), Some((67, 50)));
+    tap(g, 32, 154);
+    g.poll_at(&mut img, 650);
+    assert!(matches!(g.test_midi(), (0, 1500, 5, Playing)));
+    assert_eq!(g.midi_output(), Some((60, 50)));
+    for now in (700..=1850).step_by(50) { g.poll_at(&mut img, now); }
+    assert!(matches!(g.test_midi(), (1500, 1500, 5, Paused)));
+    tap(g, 125, 240);
+    g.poll_at(&mut img, 1860);
+    assert_eq!(g.midi_output(), Some((60, 50)));
+    g.back();
+    assert_eq!(g.midi_output(), None);
+    run(g, &mut img);
+    tap(g, 50, 80);
+    run(g, &mut img);
+    tap(g, 448, 20);
+    let b = dialog::YES;
+    tap(g, b.0 + b.2 / 2, b.1 + b.3 / 2);
+    run(g, &mut img);
+    assert_eq!(g.test_state().0, 0);
+    println!("ok: imported MIDI, tempo, chords, play/pause, drag, speed, replay, volume/mute and delete");
+    true
+}
+
 fn main() {
     host::map_flash();
     println!("size_of Gallery = {} bytes", std::mem::size_of::<gallery::Gallery>());
@@ -996,6 +1064,7 @@ fn main() {
         "decode" => decode(&a[2], &a[3]),
         "lock" => lock(&a[2], &a[3]),
         "dlg" => dlg(&a[2], &a[3]),
+        "midi" => midi_play(&a[2]),
         _ => panic!("ui | decode | lock | dlg"),
     };
     std::process::exit(if ok { 0 } else { 1 });

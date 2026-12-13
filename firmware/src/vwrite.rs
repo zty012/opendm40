@@ -1,5 +1,5 @@
 //! Host writes on the generated USB volume (vdisk.rs): delete from the PC
-//! the drag-and-drop firmware update, and the custom boot image.
+//! the drag-and-drop firmware update, the custom boot image and MIDI files.
 //!
 //! Mode (decisions-2026-10-22 #6): the volume is READ-ONLY by default
 //! ("Files live": the WP bit set, every WRITE fails 07/27/00, a new
@@ -41,7 +41,7 @@
 //!   * FAT entries of free clusters (the host allocates; `pair`), host
 //!     entries in free root slots: an 8.3 entry DM40*.BIN (a regular file,
 //!     start cluster free, at most upload::MAX bytes), long-name entries,
-//!     BOOT.BMP (24-bit BMP, see bootimage.rs), and 0xE5 marks over them
+//!     BOOT.BMP (24-bit BMP), *.MID (including *.midi aliases), and 0xE5 marks over them
 //!     (raw 32-byte records, `rec`);
 //!   * data in free clusters: staged in free clusters of the SPI disk
 //!     (`stage`, SPI FAT untouched; while a staging is active it owns the
@@ -61,8 +61,8 @@
 //! (dialog.rs; Yes = DBG:UPDATE, No / timeout = DM40FW.BIN deleted). A
 //! power cut before the commit leaves only unlinked data in free clusters.
 //!
-//! BOOT.BMP is imported after unmount or eject, never on a quiet timeout
-//! or a bus reset. Its entire chain must be present in the staging.
+//! BOOT.BMP and MIDI files are imported after unmount or eject, never on a quiet timeout
+//! or a bus reset. Each entire chain must be present in the staging.
 //!
 //! Session: while the host has the medium locked (PREVENT: Linux / macOS
 //! mount) the layout is frozen (`frozen`): no device-side change and no
@@ -218,8 +218,8 @@ struct W {
     /// not checked yet: the time it did (0 = no end pending; `release`).
     end_at: u64,
     /// A host unmount/eject has ended this upload. Import in the main loop.
-    image_pending: bool,
-    image_result: ImageStatus,
+    import_pending: bool,
+    import_result: ImportStatus,
     /// Temp files made this session; the leftover ones were deleted (boot);
     /// a delete of the temp files is due (session end).
     parks: u8,
@@ -249,8 +249,8 @@ static mut W0: W = W {
     done: (0, 0, 0, 0),
     ver: 0,
     end_at: 0,
-    image_pending: false,
-    image_result: ImageStatus::None,
+    import_pending: false,
+    import_result: ImportStatus::None,
     parks: 0,
     purged: false,
     purge: false,
@@ -404,7 +404,7 @@ pub fn staged_read(c: u32, s: u32, b: &mut [u8]) -> bool {
 /// `last_error` says why.
 pub fn write(lba: u32, d: &[u8]) -> bool {
     let w = w();
-    let r = if !w.rw { Err(E_REFUSED) } else if w.image_pending { Err(E_BUSY) } else { classify(lba, d) };
+    let r = if !w.rw { Err(E_REFUSED) } else if w.import_pending { Err(E_BUSY) } else { classify(lba, d) };
     match r {
         Ok(changed) => {
             w.last = w.now.max(1);
@@ -590,8 +590,13 @@ fn image_name(e: &[u8]) -> bool {
     e[..11].eq_ignore_ascii_case(b"BOOT    BMP")
 }
 
-fn image_record(w: &W) -> Option<Rec> {
-    w.rec.iter().copied().find(|r| r.slot != 0 && r.e[11] & 0x18 == 0 && image_name(&r.e))
+// VFAT uses a .MID short extension for .midi too.
+fn midi_name(e: &[u8]) -> bool {
+    e[8..11].eq_ignore_ascii_case(b"MID") && !e.starts_with(b"._") && e[11] & 6 == 0
+}
+
+fn import_entry(r: &Rec) -> bool {
+    r.slot != 0 && r.e[0] != 0xE5 && r.e[11] & 0x18 == 0 && (image_name(&r.e) || midi_name(&r.e))
 }
 
 /// A cluster the host may own: free in the model, freed or taken by it.
@@ -701,7 +706,8 @@ fn rec_ok(idx: usize, d: &[u8], base: usize) -> bool {
     let n = long_name(idx, d, base, &mut nm);
     let size = le32o(h, 0x1C);
     housekeeping(&nm[..n]) || (h[11] & 0x10 == 0
-        && ((update_name(h) && size <= crate::upload::MAX) || (image_name(h) && size <= crate::bootimage::MAX_BMP)))
+        && ((update_name(h) && size <= crate::upload::MAX) || (image_name(h) && size <= crate::bootimage::MAX_BMP)
+            || (midi_name(h) && size <= crate::midi::MAX_SIZE)))
 }
 
 fn root(s: u32, d: &[u8], g: &[u8]) -> R {
@@ -928,10 +934,10 @@ pub fn poll(now: u64, blocked: bool) {
     // A session end held back for an import (`release`): once the
     // file was decided (committed / bad) or after END_WAIT_MS. A host that
     // mounted again meanwhile keeps the session (its next Allow ends it).
-    if w.end_at != 0 && ((!w.image_pending && !fw_unchecked(w)) || now.saturating_sub(w.end_at) >= END_WAIT_MS) {
-        if w.image_pending {
-            w.image_pending = false;
-            w.image_result = ImageStatus::Disk;
+    if w.end_at != 0 && ((!w.import_pending && !fw_unchecked(w)) || now.saturating_sub(w.end_at) >= END_WAIT_MS) {
+        if w.import_pending {
+            w.import_pending = false;
+            w.import_result = ImportStatus::Disk;
         }
         w.end_at = 0;
         if !mounted {
@@ -939,7 +945,7 @@ pub fn poll(now: u64, blocked: bool) {
             dlog::set_stale();
         }
     }
-    if w.session && !w.locks && !mounted && now.saturating_sub(w.last) >= QUIET_MS && image_record(w).is_none() {
+    if w.session && !w.locks && !mounted && now.saturating_sub(w.last) >= QUIET_MS && !w.rec.iter().any(import_entry) {
         finish_session(false);
         dlog::set_stale();
     }
@@ -1009,15 +1015,24 @@ pub fn poll(now: u64, blocked: bool) {
             return;
         }
     }
-    if w.image_pending {
+    if w.import_pending {
         #[cfg(target_os = "none")]
         if crate::hy3131::streaming() || crate::scope::LOG_LIVE.load(core::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let result = import_image(dev);
+        let mut result = ImportStatus::None;
+        // Snapshot the entries: parking the staging mutates W.
+        for r in w.rec.into_iter().filter(import_entry) {
+            let status = import_file(dev, r);
+            if midi_name(&r.e) && !matches!(status, ImportStatus::MidiSaved) {
+                result = ImportStatus::MidiError;
+            } else if matches!(result, ImportStatus::None | ImportStatus::Saved | ImportStatus::MidiSaved) {
+                result = status;
+            }
+        }
         let w = self::w();
-        w.image_pending = false;
-        w.image_result = result;
+        w.import_pending = false;
+        w.import_result = result;
         return;
     }
     // 4. An idle staging: parked in a temp file, the SPI disk free again.
@@ -1166,52 +1181,84 @@ fn complete(start: u32, size: u32) -> Option<([u8; NST], usize)> {
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
-pub enum ImageStatus {
+pub enum ImportStatus {
     None = 0, // W0 is zeroed at boot.
     Saved,
     Invalid,
     Disk,
+    MidiSaved,
+    MidiError,
 }
 
-pub fn take_image_status() -> ImageStatus {
-    core::mem::replace(&mut w().image_result, ImageStatus::None)
+pub fn take_import_status() -> ImportStatus {
+    core::mem::replace(&mut w().import_result, ImportStatus::None)
 }
 
 /// Read a complete staged file by physical cluster. Zero blocks need no
 /// SPI allocation. Unlike USB reads, propagate any flash read error.
 #[inline(never)]
-fn import_image(dev: &mut dyn BlockDevice) -> ImageStatus {
-    use crate::bootimage::{Bmp, Store};
-    let Some(r) = image_record(w()) else { return ImageStatus::Invalid };
+fn import_file(dev: &mut dyn BlockDevice, r: Rec) -> ImportStatus {
     let size = le32o(&r.e, 0x1c);
-    let Some((chain, n)) = complete(le16o(&r.e, 0x1a) as u32, size) else { return ImageStatus::Invalid };
+    let Some((chain, n)) = complete(le16o(&r.e, 0x1a) as u32, size) else { return ImportStatus::Invalid };
     let mut raw = dlog::disk();
-    let Some(g) = dlog::geometry(&mut raw) else { return ImageStatus::Disk };
+    let Some(g) = dlog::geometry(&mut raw) else { return ImportStatus::Disk };
     if g.cb != BLK as u32 {
-        return ImageStatus::Disk;
+        return ImportStatus::Disk;
     }
     let mut physical = [0u16; NST * BPC];
     for (out, &i) in physical.chunks_exact_mut(BPC).zip(&chain[..n]) {
         let st = w().st[i as usize];
         out.copy_from_slice(&{ st.blk });
     }
-    let mut read = |mut off: u32, mut out: &mut [u8]| {
+    let file = Staged { size, data: g.data, physical };
+    use crate::calbackup::{self, Source};
+    let mut read = |off, out: &mut [u8]| file.try_fill(off, out);
+    if midi_name(&r.e) {
+        let mut head = [0; 4];
+        if size < 22 || !read(0, &mut head) || &head != b"MThd" || (w().staging && !park(dev)) {
+            return ImportStatus::MidiError;
+        }
+        let mut name = [0; 11];
+        name.copy_from_slice(&r.e[..11]);
+        name.make_ascii_uppercase();
+        let saved = calbackup::create_file(dev, name, &file);
+        dlog::set_stale();
+        return if saved.written != 0 { ImportStatus::MidiSaved } else { ImportStatus::MidiError };
+    }
+    import_image(dev, size, &mut read)
+}
+
+struct Staged {
+    size: u32,
+    data: u32,
+    physical: [u16; NST * BPC],
+}
+
+impl crate::calbackup::Source for Staged {
+    fn size(&self) -> u32 { self.size }
+    fn fill(&self, off: u32, out: &mut [u8]) { self.try_fill(off, out); }
+    fn try_fill(&self, mut off: u32, mut out: &mut [u8]) -> bool {
+        let mut raw = dlog::disk();
         while !out.is_empty() {
-            let sc = physical[off as usize / BLK];
+            let sc = self.physical[off as usize / BLK];
             let within = off % BLK as u32;
             let len = (BLK - within as usize).min(out.len());
             let (head, rest) = out.split_at_mut(len);
             if sc == 0 {
                 head.fill(0);
-            } else if !raw.read_at(g.data + (sc as u32 - 2) * g.cb + within, head) {
+            } else if !raw.read_at(self.data + (sc as u32 - 2) * BLK as u32 + within, head) {
                 return false;
             }
             off += len as u32;
             out = rest;
         }
         true
-    };
-    let Some(bmp) = Bmp::parse(size, &mut read) else { return ImageStatus::Invalid };
+    }
+}
+
+fn import_image(dev: &mut dyn BlockDevice, size: u32, read: &mut crate::bootimage::Read<'_>) -> ImportStatus {
+    use crate::bootimage::{Bmp, Store};
+    let Some(bmp) = Bmp::parse(size, read) else { return ImportStatus::Invalid };
     let store = Store::locate(dev).or_else(|| {
         // Pin the unlinked upload blocks before the allocator creates the slots.
         if w().staging && !park(dev) {
@@ -1219,15 +1266,15 @@ fn import_image(dev: &mut dyn BlockDevice) -> ImageStatus {
         }
         Store::create(dev)
     });
-    let saved = store.is_some_and(|store| store.save(dev, bmp, &mut read));
+    let saved = store.is_some_and(|store| store.save(dev, bmp, read));
     dlog::set_stale();
-    if saved { ImageStatus::Saved } else { ImageStatus::Disk }
+    if saved { ImportStatus::Saved } else { ImportStatus::Disk }
 }
 
 #[cfg(target_os = "none")]
 #[inline(never)]
 pub fn reset_image() -> Result<(), &'static str> {
-    if !spi_free() || staging() || w().image_pending
+    if !spi_free() || staging() || w().import_pending
         || crate::msc::HOST_WRITING.load(core::sync::atomic::Ordering::Relaxed)
     {
         return Err("Disk busy");
@@ -1445,7 +1492,7 @@ pub fn release_all(reset: bool) -> bool {
     w.last = 0;
     w.done = (0, 0, 0, 0);
     w.end_at = 0;
-    w.image_pending = false;
+    w.import_pending = false;
     if reset {
         w.locks = false;
     }
@@ -1464,10 +1511,10 @@ pub fn release() -> bool {
 
 fn finish_session(safe: bool) -> bool {
     let w = w();
-    if safe && w.end_at == 0 && image_record(w).is_some() {
-        w.image_pending = true;
+    if safe && w.end_at == 0 && w.rec.iter().any(import_entry) {
+        w.import_pending = true;
     }
-    if w.image_pending || fw_unchecked(w) {
+    if w.import_pending || fw_unchecked(w) {
         if w.end_at == 0 {
             w.end_at = w.now.max(1);
         }

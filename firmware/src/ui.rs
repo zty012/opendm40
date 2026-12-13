@@ -3187,7 +3187,7 @@ pub fn menu_item(i: usize, combo: &str, pressed: bool) {
         sf::glyphs(sf::TEXT22, rect(x, y + 58, 190, 27), name, STATUS_FG, bg, 8, 0);
     } else if i == 5 {
         // Gallery row above the tiles (FR-16).
-        sf::glyphs(sf::TEXT22, rect(46, 10, 388, 34), "Gallery: screenshots and logs", STATUS_FG, bg, 8, 0);
+        sf::glyphs(sf::TEXT22, rect(46, 10, 388, 34), "Gallery: screenshots, logs, MIDI", STATUS_FG, bg, 8, 0);
     } else {
         let mut t = [0u8; 48];
         let pre = b"Combined view: ";

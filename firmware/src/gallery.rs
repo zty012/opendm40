@@ -1,4 +1,4 @@
-//! Screenshot + log gallery (TODO FR-16): browse the S*.BMP screenshots and
+//! Screenshot, log and MIDI gallery (TODO FR-16): browse the S*.BMP screenshots and
 //! LOG*.DLG recordings of the SPI-flash disk (SHOTS/, LOGS/ and the root's
 //! files of earlier builds; fatdir.rs), view them full screen, delete them. Backend: csvlog.rs (`list_on` for the count and the
 //! free space, `delete_on`); the reading side (directory pages, cluster
@@ -65,7 +65,8 @@
 //!     kept across passes (screenshot.rs, csvlog commits and the SCPI
 //!     catalog use it between our passes).
 //!
-//! RAM: one `Gallery` (~0.7 KiB .bss); no frame or thumbnail buffers.
+//! RAM: one `Gallery`, including the MIDI track cursors; no frame or
+//! thumbnail buffers.
 
 use core::sync::atomic::Ordering::Relaxed;
 
@@ -75,6 +76,7 @@ use crate::dlog::{self, Src as _};
 use crate::fatren::{le16, le32, parse_bpb, Vol};
 use crate::gesture::Gesture;
 use crate::lcd::{self, Color};
+use crate::midi::{Player, State};
 use crate::msc::BlockDevice;
 use crate::stockfont::{self as sf, rect, Rect};
 
@@ -256,6 +258,8 @@ fn kind_of(e: &[u8]) -> Option<Kind> {
     let ext = [up(e[8]), up(e[9]), up(e[10])];
     if up(e[0]) == b'S' && &ext == b"BMP" {
         Some(Kind::Bmp)
+    } else if &ext == b"MID" {
+        Some(Kind::Midi)
     } else if up(e[0]) == b'L' && up(e[1]) == b'O' && up(e[2]) == b'G' && &ext == b"DLG" {
         Some(Kind::Csv)
     } else {
@@ -1304,6 +1308,12 @@ const P_INFO: u8 = 4;
 const P_NAV: u8 = 8;
 const P_DLG: u8 = 16;
 const P_MSG: u8 = 32;
+const P_MIDI: u8 = 64;
+const SEEK: (u16, u16, u16, u16) = (32, 130, 416, 48);
+const PLAY: (u16, u16, u16, u16) = (32, 213, 182, 54);
+const SLOW: (u16, u16, u16, u16) = (242, 213, 52, 54);
+const FAST: (u16, u16, u16, u16) = (396, 213, 52, 54);
+const VOLUME: (u16, u16, u16, u16) = (142, 272, 254, 44);
 
 pub struct Gallery {
     mode: Mode,
@@ -1332,6 +1342,11 @@ pub struct Gallery {
     /// Viewer: rows to restore after the running job.
     band: Option<(i16, i16)>,
     job: Job,
+    midi: Player,
+    midi_volume: u8,
+    midi_chain: Chain,
+    #[cfg(feature = "vdisk")]
+    disk_gen: u32,
 }
 
 /// Zero-initialised (.bss), set to `Gallery::new()` on the first `get`: as a
@@ -1377,6 +1392,11 @@ impl Gallery {
             vmsg: None,
             band: None,
             job: JOB0,
+            midi: Player::new(),
+            midi_volume: 50,
+            midi_chain: CHAIN0,
+            #[cfg(feature = "vdisk")]
+            disk_gen: 0,
         }
     }
 
@@ -1384,7 +1404,9 @@ impl Gallery {
     /// `draw` (its full redraw) and `poll` every pass.
     #[inline(never)] // .cold (link-native.x): not inlined into the hot caller
     pub fn open(&mut self) {
+        let midi_volume = self.midi_volume;
         *self = Gallery::new();
+        self.midi_volume = midi_volume;
         self.need = N_LIST | N_PAGE;
     }
 
@@ -1396,8 +1418,19 @@ impl Gallery {
     }
 
     /// Nothing left to do (tests: poll until idle).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn idle(&self) -> bool {
+        self.idle_work() && (self.mode != Mode::View || self.cur.kind != Kind::Midi
+            || !matches!(self.midi.state, State::Loading | State::Seeking))
+    }
+
+    #[cfg(test)]
+    pub fn test_midi(&self) -> (u32, u32, u8, State) {
+        (self.midi.position(), self.midi.duration, self.midi.speed, self.midi.state)
+    }
+
+    #[cfg(test)]
+    fn idle_work(&self) -> bool {
         self.need == 0 && self.paint == 0 && self.tpaint == 0 && self.todo == 0 && self.job.kind == JK::None && self.band.is_none()
     }
 
@@ -1467,6 +1500,8 @@ impl Gallery {
                     } else {
                         self.toggle_overlay();
                     }
+                } else if self.cur.kind == Kind::Midi {
+                    self.midi_touch(p.x, p.y);
                 } else {
                     self.toggle_overlay();
                 }
@@ -1481,14 +1516,27 @@ impl Gallery {
     /// One bounded slice (main loop, every pass while the gallery is shown
     /// and drawing is allowed).
     #[inline(never)] // .cold (link-native.x): only while the gallery is shown
-    pub fn poll(&mut self) {
-        self.poll_on(disk());
+    pub fn poll(&mut self, now: u64) {
+        self.poll_at(disk(), now);
     }
 
     /// `poll` on any block device (host tests).
+    #[cfg(test)]
     pub fn poll_on(&mut self, disk: &mut dyn BlockDevice) {
+        self.poll_at(disk, 0);
+    }
+
+    pub fn poll_at(&mut self, disk: &mut dyn BlockDevice, now: u64) {
         if crate::screenshot::frozen() {
             return;
+        }
+        #[cfg(feature = "vdisk")]
+        {
+            let gen = dlog::gen();
+            if self.disk_gen != gen {
+                self.disk_gen = gen;
+                self.need |= N_LIST | if self.mode == Mode::Grid { N_PAGE } else { N_FIND };
+            }
         }
         self.do_paint();
         let b = busy_reason();
@@ -1528,7 +1576,11 @@ impl Gallery {
                 self.need &= !N_CUR;
                 self.load_cur(&mut io);
             } else {
-                self.work(&mut io);
+                if self.mode == Mode::View && self.cur.kind == Kind::Midi {
+                    self.midi_poll(&mut io, now);
+                } else {
+                    self.work(&mut io);
+                }
             }
         } else {
             self.need = 0;
@@ -1557,7 +1609,11 @@ impl Gallery {
         self.mode = Mode::View;
         self.rank = rank;
         self.cur = e;
-        self.overlay = overlay || e.kind == Kind::Csv;
+        self.overlay = overlay || e.kind != Kind::Bmp;
+        if e.kind == Kind::Midi {
+            self.midi = Player::new();
+            self.midi_chain = Chain::new(e.start);
+        }
         self.vmsg = None;
         self.band = None;
         self.full = false;
@@ -1585,6 +1641,7 @@ impl Gallery {
     }
 
     fn stop_view(&mut self) {
+        self.midi.suspend();
         if matches!(self.job.kind, JK::View | JK::Chart) {
             let keep = self.job.stats;
             self.job.kind = JK::None;
@@ -1604,7 +1661,7 @@ impl Gallery {
     }
 
     fn toggle_overlay(&mut self) {
-        if self.cur.kind == Kind::Csv {
+        if self.cur.kind != Kind::Bmp {
             return;
         }
         self.overlay = !self.overlay;
@@ -1625,6 +1682,10 @@ impl Gallery {
 
     fn on_busy_change(&mut self) {
         match self.mode {
+            Mode::View if self.cur.kind == Kind::Midi => {
+                self.midi.suspend();
+                self.paint |= P_ALL;
+            }
             Mode::Grid if self.st == St::Ok && self.total > 0 => self.paint |= P_NAV,
             Mode::Grid => self.paint |= P_ALL,
             Mode::View if self.need & N_CUR != 0 => self.paint |= P_MSG,
@@ -1751,12 +1812,16 @@ impl Gallery {
                         self.paint |= P_BAR;
                     }
                 }
-                if e.start != self.cur.start || (e.size != self.cur.size && e.kind == Kind::Bmp) {
+                if e.start != self.cur.start || (e.size != self.cur.size && e.kind != Kind::Csv) {
                     // Rewritten under us (a host): show it again.
-                    self.cur = e;
-                    self.stop_view();
-                    self.job.stats = false;
-                    self.paint |= P_ALL;
+                    if e.kind == Kind::Midi {
+                        self.view(rank, e, true);
+                    } else {
+                        self.cur = e;
+                        self.stop_view();
+                        self.job.stats = false;
+                        self.paint |= P_ALL;
+                    }
                 }
             }
             Some((t, _, None)) => {
@@ -1981,6 +2046,7 @@ impl Gallery {
                 }
             }
             (Kind::Csv, ph) => self.step_dlg(io, ph),
+            (Kind::Midi, _) => self.finish(),
         }
     }
 
@@ -2178,6 +2244,9 @@ impl Gallery {
         if self.paint & P_BAR != 0 && (self.mode == Mode::View) && (self.overlay || self.cur.kind == Kind::Csv) {
             title_bar_view(self.rank, self.total, &self.cur);
         }
+        if self.paint & P_MIDI != 0 && self.mode == Mode::View {
+            self.midi_panel();
+        }
         if self.paint & P_MSG != 0 && self.mode == Mode::View {
             self.view_msg();
         }
@@ -2217,7 +2286,7 @@ impl Gallery {
                     St::Ok => {
                         self.grid_info();
                         if self.total == 0 {
-                            message(M_BG, "No screenshots or logs", "Swipe down with 3 fingers to save a screenshot");
+                            message(M_BG, "Gallery is empty", "Swipe down with 3 fingers to save a screenshot");
                         } else {
                             for i in 0..self.n {
                                 self.tile(i);
@@ -2228,6 +2297,13 @@ impl Gallery {
                 }
             }
             Mode::View | Mode::Dialog => {
+                if self.cur.kind == Kind::Midi && self.vmsg.is_none() {
+                    title_bar_view(self.rank, self.total, &self.cur);
+                    fill((0, BAR_H, 480, 320 - BAR_H), M_BG);
+                    self.midi_panel();
+                    if self.mode == Mode::Dialog { self.paint_dialog(); }
+                    return;
+                }
                 if self.cur.kind == Kind::Csv {
                     title_bar_view(self.rank, self.total, &self.cur);
                     fill((0, BAR_H, 480, 320 - BAR_H), M_BG);
@@ -2344,16 +2420,139 @@ impl Gallery {
         if wn + 6 + ws <= r.w {
             small(r, sz.str(), DIM, M_TILE, 4);
         }
+        if e.kind == Kind::Midi {
+            let p = rect(x + 4, y + 4, TH_W as i16, TH_H as i16);
+            sf::glyphs(sf::TEXT22, p, "MIDI", ACCENT, IMG_BG, 8, 0);
+            return;
+        }
         self.todo |= 1 << i;
         if self.job.kind == JK::Tile(i as u8) {
             self.job = JOB0;
         }
     }
 
+    fn midi_view(&self) -> bool {
+        self.mode == Mode::View && self.cur.kind == Kind::Midi && self.need & N_CUR == 0
+    }
+
+    pub fn midi_output(&self) -> Option<(u8, u8)> {
+        if self.midi_view() && self.busy.is_none() && self.midi_volume != 0 {
+            self.midi.note().map(|note| (note, self.midi_volume))
+        } else {
+            None
+        }
+    }
+
+    pub fn midi_volume_hit(&self, x: u16, y: u16) -> bool {
+        self.midi_view() && inside(VOLUME, x, y)
+    }
+
+    pub fn midi_drag(&mut self, x: u16, y: u16, end_x: u16) -> bool {
+        if !self.midi_view() || !(inside(SEEK, x, y) || inside(VOLUME, x, y)) {
+            return false;
+        }
+        self.midi_touch_at(x, y, end_x);
+        true
+    }
+
+    fn midi_set_volume(&mut self, x: u16) {
+        let span = VOLUME.2 - 1;
+        let offset = x.saturating_sub(VOLUME.0).min(span);
+        let volume = ((offset * 100 + span / 2) / span) as u8;
+        if volume != self.midi_volume {
+            self.midi_volume = volume;
+            self.paint |= P_MIDI;
+        }
+    }
+
+    fn midi_seek(&mut self, x: u16) {
+        let part = x.saturating_sub(SEEK.0).min(SEEK.2) as u64;
+        self.midi.seek((self.midi.duration as u64 * part / SEEK.2 as u64) as u32, self.midi.wants_play());
+        self.paint |= P_MIDI;
+    }
+
+    fn midi_touch(&mut self, x: u16, y: u16) {
+        self.midi_touch_at(x, y, x);
+    }
+
+    fn midi_touch_at(&mut self, x: u16, y: u16, end_x: u16) {
+        if self.busy.is_some() || self.vmsg.is_some() || matches!(self.midi.state, State::Loading | State::Invalid) { return; }
+        if inside(VOLUME, x, y) { self.midi_set_volume(end_x); }
+        else if inside(SEEK, x, y) { self.midi_seek(end_x); }
+        else if inside(PLAY, x, y) { self.midi.toggle(); self.paint |= P_MIDI; }
+        else if inside(SLOW, x, y) { self.midi.speed = self.midi.speed.saturating_sub(1).max(2); self.paint |= P_MIDI; }
+        else if inside(FAST, x, y) { self.midi.speed = (self.midi.speed + 1).min(8); self.paint |= P_MIDI; }
+    }
+
+    #[inline(never)]
+    #[link_section = ".text.a2.midi_poll"]
+    fn midi_poll(&mut self, io: &mut Io, now: u64) {
+        let state = self.midi.state;
+        let pos = self.midi.position() / 250;
+        let mut src = GSrc { io, chain: &mut self.midi_chain, size: self.cur.size };
+        self.midi.poll(&mut src, self.cur.size, now);
+        if state != self.midi.state || pos != self.midi.position() / 250 { self.paint |= P_MIDI; }
+    }
+
+    #[inline(never)]
+    // The zero-wait space below the loader marker keeps region C above 4 KiB free.
+    #[link_section = ".text.a2.midi_panel"]
+    fn midi_panel(&mut self) {
+        if self.busy.is_some() || self.vmsg.is_some() {
+            self.view_msg();
+            return;
+        }
+        fill((32, 70, 416, 48), M_BG);
+        if matches!(self.midi.state, State::Loading | State::Invalid) {
+            let label = if self.midi.state == State::Loading { "Reading MIDI" } else { "Unsupported or invalid MIDI" };
+            sf::glyphs(sf::TEXT22, rect(32, 70, 416, 48), label, FG, M_BG, 8, 0);
+            return;
+        }
+        let mut times = Tb::new();
+        if self.midi.state == State::Seeking {
+            times.s("Seeking...");
+        } else {
+            dur_txt(&mut times, self.midi.position());
+            times.s(" / ");
+            dur_txt(&mut times, self.midi.duration);
+        }
+        sf::glyphs(sf::TEXT22, rect(32, 70, 416, 48), times.str(), FG, M_BG, 8, 0);
+        let w = (SEEK.2 as u64 * self.midi.position() as u64 / self.midi.duration.max(1) as u64) as i16;
+        fill((32, 149, 416, 10), M_TILE);
+        if w != 0 { fill((32, 149, w, 10), ACCENT); }
+        let play = if self.midi.wants_play() { "Pause" } else { "Play" };
+        for (box_, text, bg) in [(PLAY, play, ACCENT), (SLOW, "-", M_TILE), (FAST, "+", M_TILE)] {
+            sf::rbox(r4(box_), 6, bg, M_BG);
+            sf::glyphs(sf::TEXT22, r4(box_), text, FG, bg, 8, 0);
+        }
+        let speed = ["0.50x", "0.75x", "1.00x", "1.25x", "1.50x", "1.75x", "2.00x"];
+        sf::glyphs(sf::TEXT22, rect(294, 213, 102, 54), speed[(self.midi.speed - 2) as usize], FG, M_BG, 8, 0);
+        self.midi_volume_row();
+    }
+
+    #[inline(never)]
+    fn midi_volume_row(&self) {
+        let mut value = Tb::new();
+        value.u(self.midi_volume as u32);
+        value.c(b'%');
+        small(rect(32, 272, 100, 44), "Volume", FG, M_BG, 1);
+        sf::label(sf::F14, rect(406, 272, 42, 44), value.str(), FG, M_BG, 4, 1);
+        let (x, y, w) = (VOLUME.0 as i16, 289, VOLUME.2 as i16);
+        let level = w * self.midi_volume as i16 / 100;
+        fill((x, y, w, 10), M_TILE);
+        if level != 0 {
+            fill((x, y, level, 10), ACCENT);
+        }
+    }
+
     fn paint_dialog(&mut self) {
         match self.dlg {
             Dlg::Delete | Dlg::Deleting => {
-                let t = if self.cur.kind == Kind::Csv { "Delete this log?" } else { "Delete screenshot?" };
+                let t = match self.cur.kind {
+                    Kind::Bmp => "Delete screenshot?",
+                    Kind::Csv => "Delete this log?",
+                    Kind::Midi => "Delete this MIDI?",
+                };
                 dialog_box(t, name_txt(&self.cur.name).str(), Some("Delete"))
             }
             Dlg::Info(t, m) => dialog_box(t, m, None),

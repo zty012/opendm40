@@ -169,7 +169,7 @@ The oscilloscope has its own drags and taps; see
 
 The main menu has six tiles:
 
-- **Gallery: screenshots and logs**: the screenshots and Record-page
+- **Gallery: screenshots, logs, MIDI**: the screenshots and Record-page
   recordings stored on the meter ([The gallery](#the-gallery)).
 - **Multimeter** ([Multimeter](#multimeter)).
 - **Oscilloscope** ([Oscilloscope](#oscilloscope)).
@@ -2259,7 +2259,8 @@ Set in **Settings > Other > USB disk**.
   the folder in the file manager (F5) to see them.
 - **PC can edit**: you can delete files in `LOGS/`, `SCOPE/` and `SHOTS/`
   from the computer, and copy a firmware update file into the top folder
-  ([Update](#update)) or set a [custom boot image](#set-a-custom-boot-image).
+  ([Update](#update)) or set a [custom boot image](#set-a-custom-boot-image). You can also
+  [import MIDI files](#play-a-midi-file).
   New files from the meter appear only after an eject
   or a re-plug. Nothing else can be changed: other files copied onto the
   drive are gone at the next eject or re-plug, and `INFO/` and `DEBUG/` stay
@@ -2340,14 +2341,14 @@ straight to the computer ([dm40dbg.py](../../firmware/tools/dm40dbg.py)).
 
 ### The gallery
 
-To open it: main menu, **Gallery: screenshots and logs** (the top tile).
+To open it: main menu, **Gallery: screenshots, logs, MIDI** (the top tile).
 
 ![The gallery](img/gallery.png)
 
 *The gallery.*
 
 - The grid shows six files per page, newest first: screenshots, then
-  recordings from the Record page (`LOGnnn`). Fast recordings, inrush
+  recordings from the Record page (`LOGnnn`), then imported MIDI files. Fast recordings, inrush
   captures and scope captures are not shown; delete those from the computer
   ([PC can edit](#files-live-and-pc-can-edit)) or with `MMEM:DEL`. Each
   tile has a thumbnail (a small chart for a recording), the name and the
@@ -2366,6 +2367,17 @@ To open it: main menu, **Gallery: screenshots and logs** (the top tile).
 - **< Back** in the title bar or **MENU** goes back.
 
 The gallery also shows the screenshots made by the stock firmware.
+
+#### Play a MIDI file
+
+1. Select **PC can edit** in **Settings > Other > USB disk**. Reconnect the USB cable.
+2. Copy a `.mid` or `.midi` file to the root of **DM40**. Safely eject the drive and wait for **MIDI saved** before unplugging.
+3. Open **Gallery** and tap the **MIDI** tile for the file. Tap **Play**.
+4. Tap **Pause** to pause. Tap or drag the progress bar to seek. Tap **−** or **+** to change speed from 0.50× to 2.00×.
+
+The player supports Standard MIDI Files of type 0 or 1, up to 16 tracks and 128 KiB per file. The buzzer plays one pitch at a time, using the highest active note and skipping percussion. Tap or drag **Volume** during playback to set the MIDI volume. Set it to 0% to mute the music. This does not change the key or alarm volume. Meter alarms take priority.
+
+The gallery shows the FAT short filename. If **MIDI not saved** appears because that name already exists, rename the file on the computer or delete the existing song from **Gallery** before importing again.
 
 ## Settings
 

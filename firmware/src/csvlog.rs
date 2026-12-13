@@ -1255,6 +1255,7 @@ pub fn func_label(code: u8) -> &'static str {
 pub enum Kind {
     Bmp,
     Csv,
+    Midi,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1323,6 +1324,8 @@ fn kind_of_name(e: &[u8]) -> Option<Kind> {
     let ext = [up(e[8]), up(e[9]), up(e[10])];
     if up(e[0]) == b'S' && &ext == b"BMP" {
         Some(Kind::Bmp)
+    } else if &ext == b"MID" {
+        Some(Kind::Midi)
     } else if &ext == b"DLG"
         && ((up(e[0]) == b'L' && up(e[1]) == b'O' && up(e[2]) == b'G')
             || e[..4].iter().map(|&c| up(c)).eq(*b"SCOP")

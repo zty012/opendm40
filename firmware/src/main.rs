@@ -2596,6 +2596,7 @@ mod dlog;
 mod fastenc;
 mod fastlog;
 mod gallery;
+mod midi;
 mod fatdir;
 mod setfile;
 mod upload;

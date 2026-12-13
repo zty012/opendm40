@@ -1487,6 +1487,8 @@ mdir -i $W/sf2.img :: | grep -qE "^_SETTING BIN +8192" || { echo "FAIL: setfile 
 echo "ok: setfile"
 
 python3 -I bootimage_test.py "$W/t"
+rustc --edition 2021 -O --cfg test -A warnings ../gallery-test/main.rs -o "$W/gallery"
+python3 -I midi_test.py "$W/t" "$W/gallery"
 
 echo "=== vwrite: host writes on the USB volume (delete from the PC, drag-and-drop firmware update)"
 # vwrite_test.py: mtools-made sector diffs written through vserve (main.rs)

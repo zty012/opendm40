@@ -290,6 +290,8 @@ mod vdisk;
 mod vwrite;
 #[path = "../../src/bootimage.rs"]
 mod bootimage;
+#[path = "../../src/midi.rs"]
+mod midi;
 
 /// Memory map for vdisk's reader: (address, bytes).
 static MEM: std::sync::OnceLock<Vec<(u32, Vec<u8>)>> = std::sync::OnceLock::new();
@@ -592,7 +594,7 @@ fn vserve(a: &[String]) {
                 let dev = unsafe { &mut *devp };
                 dev.cut = Some(dev.writes + arg as usize);
             }
-            b'J' => reply[0] = vwrite::take_image_status() as u8,
+            b'J' => reply[0] = vwrite::take_import_status() as u8,
             b'K' => {
                 let dev = unsafe { &mut *devp };
                 let store = bootimage::Store::locate(dev);

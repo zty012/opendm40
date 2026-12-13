@@ -546,7 +546,14 @@ fn buzz_k(vol: u8) -> f32 {
 /// Buzzer on/off at `vol` 0..100 %.
 fn buzzer(on: bool, vol: u8) {
     let duty = if on { (BUZZER_ARR as f32 * buzz_k(vol)) as u32 } else { 0 };
-    unsafe { w32(TIM14 + 0x34, duty) };
+    unsafe {
+        w32(TIM14 + 0x34, duty);
+        if crate::mmio::r32(TIM14 + 0x28) != 4 {
+            w32(TIM14 + 0x28, 4);
+            w32(TIM14 + 0x2C, BUZZER_ARR - 1);
+            w32(TIM14 + 0x14, 1);
+        }
+    }
 }
 
 /// The danger alarm's tone (danger::tone_at: 0 off, 1 high, 2 low) at `vol`
@@ -560,12 +567,15 @@ fn buzzer_tone(tone: u8, vol: u8) {
     let arr = if tone == 2 { BUZZER_ARR_LO } else { BUZZER_ARR };
     let ccr = if tone == 0 { 0 } else { (arr as f32 * buzz_k(vol)) as u32 };
     unsafe {
+        let midi = crate::mmio::r32(TIM14 + 0x28) != 4;
+        if midi { w32(TIM14 + 0x28, 4); }
         if crate::mmio::r32(TIM14 + 0x2C) != arr - 1 {
             w32(TIM14 + 0x2C, arr - 1);
         }
         if crate::mmio::r32(TIM14 + 0x34) != ccr {
             w32(TIM14 + 0x34, ccr);
         }
+        if midi { w32(TIM14 + 0x14, 1); }
     }
 }
 
@@ -1706,6 +1716,7 @@ impl App {
             self.beep_until = 0;
         }
         self.alert_beep(now);
+        self.midi_buzzer(can_draw);
         // The continuity / diode beeper (HY3131 CMP pin) has no loudness:
         // off at volume 0 % (Dmm::poll applies a change).
         crate::hy3131::set_beeper(self.volume > 0);
@@ -1861,12 +1872,14 @@ impl App {
                 }
                 Some(false) => self.toast(now, crate::dialog::FW_BAD, false),
                 None => {
-                    use crate::vwrite::ImageStatus;
-                    match crate::vwrite::take_image_status() {
-                        ImageStatus::None => {}
-                        ImageStatus::Saved => self.toast(now, "Boot image saved", true),
-                        ImageStatus::Invalid => self.toast(now, "Invalid BOOT.BMP", false),
-                        ImageStatus::Disk => self.toast(now, "Could not save boot image", false),
+                    use crate::vwrite::ImportStatus;
+                    match crate::vwrite::take_import_status() {
+                        ImportStatus::None => {}
+                        ImportStatus::MidiSaved => self.toast(now, "MIDI saved", true),
+                        ImportStatus::MidiError => self.toast(now, "MIDI not saved", false),
+                        ImportStatus::Saved => self.toast(now, "Boot image saved", true),
+                        ImportStatus::Invalid => self.toast(now, "Invalid BOOT.BMP", false),
+                        ImportStatus::Disk => self.toast(now, "Could not save boot image", false),
                     }
                 }
             }
@@ -1941,7 +1954,7 @@ impl App {
         }
         // Gallery (FR-16): one bounded disk / drawing slice per pass.
         if self.view == View::Gallery {
-            crate::gallery::get().poll();
+            crate::gallery::get().poll(now);
             return;
         }
         // The inrush page: its state line / button (app_inrush_live.rs).
@@ -3207,11 +3220,17 @@ impl App {
             Gesture::KeyUp(1) if self.run_key == 1 => self.run_down = None,
             // AUTO released before RUN_LONG_MS: the short press.
             Gesture::KeyUp(2) if self.run_key == 2 && self.run_down.take().is_some() => self.auto_key_end(clk, false),
+            Gesture::Drag(start, end, _) if self.view == View::Gallery => {
+                captured = crate::gallery::get().midi_drag(start.x, start.y, end.x);
+            }
             Gesture::Tap(_) | Gesture::SwipeLeft | Gesture::SwipeRight if self.view == View::Gallery => {
-                if matches!(g, Gesture::Tap(_)) {
-                    self.beep(now, 30);
+                let gallery = crate::gallery::get();
+                if let Gesture::Tap(p) = g {
+                    if !gallery.midi_volume_hit(p.x, p.y) {
+                        self.beep(now, 30);
+                    }
                 }
-                if crate::gallery::get().touch(g) == crate::gallery::Out::Exit {
+                if gallery.touch(g) == crate::gallery::Out::Exit {
                     self.show(View::Menu, clk);
                 }
             }
@@ -3489,6 +3508,35 @@ impl App {
         if on != self.alert_buzz && self.beep_until == 0 {
             self.alert_buzz = on;
             buzzer(on, self.volume);
+        }
+    }
+
+    #[inline(never)]
+    fn midi_buzzer(&self, can_draw: bool) {
+        if self.alarm.sounding() || self.alert_buzz || self.beep_until != 0 {
+            return;
+        }
+        let music = if self.view == View::Gallery && can_draw && self.overlay.is_none() {
+            crate::gallery::get().midi_output()
+        } else {
+            None
+        };
+        if let Some((note, volume)) = music {
+            let arr = crate::midi::period(note);
+            let duty = (arr as f32 * buzz_k(100) * (volume as f32 / 100.0)) as u32;
+            unsafe {
+                let new_pitch = crate::mmio::r32(TIM14 + 0x28) != 39 || crate::mmio::r32(TIM14 + 0x2C) != arr - 1;
+                if crate::mmio::r32(TIM14 + 0x34) != duty {
+                    w32(TIM14 + 0x34, duty);
+                }
+                if new_pitch {
+                    w32(TIM14 + 0x28, 39);
+                    w32(TIM14 + 0x2C, arr - 1);
+                    w32(TIM14 + 0x14, 1);
+                }
+            }
+        } else if unsafe { crate::mmio::r32(TIM14 + 0x28) } != 4 {
+            buzzer(false, self.volume);
         }
     }
 
