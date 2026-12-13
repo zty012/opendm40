@@ -430,6 +430,14 @@ def main():
     short = [sum(1 for gt in toks for cx, s, _, _, _ in gt if lens[cx][s] <= k) * 100.0 / ntok for k in range(1, maxl + 1)]
     huf_bytes = sum(len(c) + len(s) for c, s in zip(cnt, syms))
     for name, a, (line_h, descent, four, gl, cls) in loaded:
+        if name in ('TEXT22', 'ASCII26'):
+            # MiSans uses the stock Huffman tables without retraining them.
+            out.extend(['include!("misans%s.rs");' % line_h, ''])
+            if four:
+                for code, *_ in gl:
+                    if code < CJK_FROM:
+                        next(four_toks)
+            continue
         bpp = 4 if four else 1
         blob = bytearray()
         entries = []
